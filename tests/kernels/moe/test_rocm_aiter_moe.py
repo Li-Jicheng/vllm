@@ -1221,6 +1221,71 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
     fused_moe.assert_not_called()
 
 
+@pytest.mark.skipif(
+    not (on_gfx942() or on_gfx950()),
+    reason="AITER unquantized MoE test is for CDNA3/CDNA4",
+)
+def test_aiter_unquantized_experts_llama4_router_weight_applied_once(
+    workspace_init,
+):
+    """Llama-4 top-1 routing weights the input in prepare; AITER applying
+    doweight_stage1 as well would weight it a second time."""
+    from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+        MoEPrepareAndFinalizeNoDPEPModular,
+    )
+
+    _assert_aiter_supported()
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    num_tokens, hidden_dim, intermediate_dim, num_experts = 64, 2048, 1024, 16
+    (w1_ref, w1, _, _), (w2_ref, w2, _, _) = make_test_weights(
+        num_experts, intermediate_dim, hidden_dim
+    )
+    w1, w2 = rocm_aiter_ops.shuffle_weights(w1, w2)
+    experts = AiterUnquantizedExperts(
+        make_dummy_moe_config(
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_size=intermediate_dim,
+        ),
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), experts)
+    x = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    # Llama4MoE.custom_routing_function: sigmoid of the top-1 logit.
+    topk_weights, topk_ids = torch.topk(torch.randn(num_tokens, num_experts) * 2, 1)
+    topk_weights = topk_weights.sigmoid()
+    out = kernel.apply(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids.to(torch.int32),
+        MoEActivation.SILU,
+        num_experts,
+        None,
+        True,
+    )
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for expert in topk_ids.unique().tolist():
+        tokens = (topk_ids[:, 0] == expert).nonzero()[:, 0]
+        xi = x[tokens].float() * topk_weights[tokens].float()
+        gate, up = (xi @ w1_ref[expert].float().t()).chunk(2, -1)
+        ref[tokens] = (torch.nn.functional.silu(gate) * up) @ w2_ref[expert].float().t()
+    err = ((out.float() - ref).norm() / ref.norm()).item()
+    assert err < 0.02, f"router weight applied more than once: {err:.4f}"
+
+
 @pytest.mark.parametrize(
     ("backend", "arch", "activation"),
     [

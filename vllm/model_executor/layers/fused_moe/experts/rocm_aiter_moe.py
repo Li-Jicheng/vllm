@@ -558,6 +558,13 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     _AITER_QUANT_TYPE: AiterQuantType
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
 
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        # This kernel applies the router weight at GEMM1 (doweight_stage1 or
+        # tkw1), so prepare must not weight the input as well.
+        if self._SUPPORTS_ROUTER_WEIGHT_ON_INPUT:
+            return mk.RouterWeightApplication.GEMM1
+        return mk.RouterWeightApplication.PREPARE
+
     def _extra_fused_moe_kwargs(self) -> dict:
         """Leaf-specific extra kwargs for `rocm_aiter_fused_experts`."""
         return {}
