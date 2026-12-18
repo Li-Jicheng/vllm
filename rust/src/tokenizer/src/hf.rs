@@ -345,6 +345,10 @@ impl Tokenizer for HuggingFaceTokenizer {
         self.special_token_ids.binary_search(&token_id).is_ok()
     }
 
+    fn supports_guidance(&self) -> bool {
+        true
+    }
+
     fn create_decode_stream(
         &self,
         prompt_token_ids: &[u32],

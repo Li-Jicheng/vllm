@@ -29,7 +29,9 @@ pub use output::{
 };
 pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
-use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+use vllm_engine_core_client::protocol::structured_outputs::{
+    StructuredOutputBackend, StructuredOutputConstraint,
+};
 pub use vllm_llm::FinishReason;
 use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
@@ -83,15 +85,33 @@ impl TextRequestProcessor {
         self
     }
 
-    /// Override the structured-output backend, xgrammar by default.
+    /// Override the structured-output backend, auto by default.
     pub fn with_structured_outputs_backend(mut self, backend: StructuredOutputBackend) -> Self {
         self.structured_outputs_backend = backend;
         self
     }
 
-    /// Return the backend that compiles every structured-output constraint.
+    /// Return the configured structured-output backend.
     pub fn structured_outputs_backend(&self) -> StructuredOutputBackend {
         self.structured_outputs_backend
+    }
+
+    /// Resolve the structured-output backend for one request's constraint.
+    ///
+    /// `auto` selects xgrammar unless it rejects a JSON schema and guidance or
+    /// outlines can enforce it; a request without a constraint uses xgrammar,
+    /// which compiles parser-built output grammars.
+    pub fn structured_outputs_backend_for(
+        &self,
+        constraint: Option<&StructuredOutputConstraint>,
+    ) -> Result<StructuredOutputBackend> {
+        match constraint {
+            Some(constraint) => self
+                .structured_outputs_backend
+                .resolve(constraint, self.backend.tokenizer().supports_guidance())
+                .map_err(Error::from),
+            None => Ok(self.structured_outputs_backend.for_no_constraint()),
+        }
     }
 
     /// Return the tokenizer used by this processor.
@@ -252,7 +272,7 @@ impl TextLlm {
         self
     }
 
-    /// Override the structured-output backend, xgrammar by default.
+    /// Override the structured-output backend, auto by default.
     pub fn with_structured_outputs_backend(mut self, backend: StructuredOutputBackend) -> Self {
         self.processor = self.processor.with_structured_outputs_backend(backend);
         self
@@ -505,6 +525,45 @@ mod tests {
                 ),
             ]
         "#]].assert_debug_eq(&errors);
+    }
+
+    #[test]
+    fn structured_outputs_backend_for_resolves_auto_per_request() {
+        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), 64);
+        let unsupported = StructuredOutputConstraint::Json(serde_json::json!({
+            "type": "integer",
+            "multipleOf": 2,
+        }));
+
+        assert_eq!(
+            processor.structured_outputs_backend_for(Some(&unsupported)).unwrap(),
+            StructuredOutputBackend::Guidance
+        );
+        // Without a constraint, `auto` keeps xgrammar for parser output grammars.
+        assert_eq!(
+            processor.structured_outputs_backend_for(None).unwrap(),
+            StructuredOutputBackend::Xgrammar
+        );
+
+        let xgrammar = TextRequestProcessor::new(Arc::new(TestTextBackend), 64)
+            .with_structured_outputs_backend(StructuredOutputBackend::Xgrammar);
+        let error = xgrammar.structured_outputs_backend_for(Some(&unsupported)).unwrap_err();
+        assert!(error.to_report_string().contains("not supported by xgrammar"));
+
+        let tokenizerless = TextRequestProcessor::new(Arc::new(TokenizerlessTextBackend), 64);
+        let error = tokenizerless.structured_outputs_backend_for(Some(&unsupported)).unwrap_err();
+        assert!(
+            error
+                .to_report_string()
+                .contains("No compatible structured output backend was found")
+        );
+
+        let outlines = TextRequestProcessor::new(Arc::new(TestTextBackend), 64)
+            .with_structured_outputs_backend(StructuredOutputBackend::Outlines);
+        assert_eq!(
+            outlines.structured_outputs_backend_for(None).unwrap(),
+            StructuredOutputBackend::Outlines
+        );
     }
 
     #[test]

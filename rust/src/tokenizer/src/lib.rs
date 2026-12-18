@@ -101,6 +101,15 @@ pub trait Tokenizer: Send + Sync {
         false
     }
 
+    /// Whether the guidance structured-output backend supports this tokenizer.
+    ///
+    /// Mirrors Python's `GuidanceBackend.is_tokenizer_supported`: guidance
+    /// accepts fast Hugging Face tokenizers (`tokenizer.json`) and Tekken
+    /// tokenizers.
+    fn supports_guidance(&self) -> bool {
+        false
+    }
+
     /// Create a stateful incremental decoder primed with the given prompt
     /// tokens.
     ///

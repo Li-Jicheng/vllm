@@ -567,6 +567,9 @@ where
 
     let chat = ChatLlm::from_shared_backend(llm, backend)
         .with_served_model_name("test-model")
+        .with_structured_outputs_backend(
+            vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend::Xgrammar,
+        )
         .with_mm_processor_cache(mm_cache);
     let state = Arc::new(configure_state(AppState::new(
         vec!["test-model".to_string()],

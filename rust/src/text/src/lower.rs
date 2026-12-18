@@ -204,7 +204,13 @@ pub fn lower_sampling_params(
     // chat may have replaced the user's constraint with a parser-built output
     // grammar.
     let structured_outputs = structured_outputs
-        .map(|params| EngineCoreStructuredOutputsParams::new(params, structured_outputs_backend))
+        .map(|params| {
+            EngineCoreStructuredOutputsParams::resolve(
+                params,
+                structured_outputs_backend,
+                tokenizer.supports_guidance(),
+            )
+        })
         .transpose()?;
 
     // Mirrors the model-generation-config inheritance used by vLLM's OpenAI chat
@@ -670,6 +676,110 @@ mod tests {
         assert_eq!(
             params.structured_outputs.unwrap().backend,
             StructuredOutputBackend::Guidance
+        );
+    }
+
+    #[test]
+    fn lower_sampling_params_defaults_to_auto_fallback_for_unsupported_json_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "n": { "type": "integer", "multipleOf": 5 } },
+            "required": ["n"],
+        });
+        for schema in [
+            schema.clone(),
+            serde_json::Value::String(schema.to_string()),
+        ] {
+            let params = lower_sampling_params(
+                SamplingParams {
+                    structured_outputs: Some(StructuredOutputsParams::json(schema)),
+                    ..Default::default()
+                },
+                SamplingHints::default(),
+                sample_sampling_limits(),
+                StructuredOutputBackend::default(),
+                3,
+                &stub_tokenizer(),
+            )
+            .expect("auto falls back to another backend");
+            assert_eq!(
+                params.structured_outputs.unwrap().backend,
+                StructuredOutputBackend::Guidance
+            );
+        }
+    }
+
+    #[test]
+    fn lower_sampling_params_auto_falls_back_to_outlines_for_guidance_unsupported_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "patternProperties": { "^a": { "type": "string" } },
+            "properties": {},
+        });
+        let params = lower_sampling_params(
+            SamplingParams {
+                structured_outputs: Some(StructuredOutputsParams::json(schema)),
+                ..Default::default()
+            },
+            SamplingHints::default(),
+            sample_sampling_limits(),
+            StructuredOutputBackend::default(),
+            3,
+            &stub_tokenizer(),
+        )
+        .expect("auto falls back to outlines");
+        assert_eq!(
+            params.structured_outputs.unwrap().backend,
+            StructuredOutputBackend::Outlines
+        );
+    }
+
+    #[test]
+    fn lower_sampling_params_auto_requires_guidance_compatible_tokenizer() {
+        struct SlowTokenizer(TestTokenizer);
+        impl vllm_tokenizer::Tokenizer for SlowTokenizer {
+            fn encode_with(
+                &self,
+                text: &str,
+                add_special_tokens: bool,
+                added_tokens: vllm_tokenizer::AddedTokens,
+            ) -> vllm_tokenizer::Result<Vec<u32>> {
+                self.0.encode_with(text, add_special_tokens, added_tokens)
+            }
+            fn decode(
+                &self,
+                token_ids: &[u32],
+                skip_special_tokens: bool,
+            ) -> vllm_tokenizer::Result<String> {
+                self.0.decode(token_ids, skip_special_tokens)
+            }
+            fn token_to_id(&self, token: &str) -> Option<u32> {
+                self.0.token_to_id(token)
+            }
+            fn id_to_token(&self, id: u32) -> Option<String> {
+                self.0.id_to_token(id)
+            }
+        }
+        let error = lower_sampling_params(
+            SamplingParams {
+                structured_outputs: Some(StructuredOutputsParams::json(serde_json::json!({
+                    "type": "array",
+                    "uniqueItems": true,
+                }))),
+                ..Default::default()
+            },
+            SamplingHints::default(),
+            sample_sampling_limits(),
+            StructuredOutputBackend::default(),
+            3,
+            &SlowTokenizer(stub_tokenizer()),
+        )
+        .unwrap_err();
+        assert!(error.kind().is_invalid_request());
+        assert!(
+            error
+                .to_report_string()
+                .contains("No compatible structured output backend was found")
         );
     }
 

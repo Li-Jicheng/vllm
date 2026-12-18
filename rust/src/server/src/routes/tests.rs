@@ -6319,23 +6319,25 @@ async fn chat_structured_outputs_use_configured_backend() {
 
 /// A JSON schema xgrammar would enforce only in part is rejected with the same
 /// error whether it stays on its own field (no tools) or a parser composes it
-/// into the output grammar (with tools).
+/// into the output grammar (with tools), when xgrammar is selected explicitly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
-    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
-        b"engine-composed-schema-check",
-        default_stream_output_specs(),
-        Arc::new(FakeChatBackend::new().with_parser_selections(
-            ParserSelection::Explicit("qwen3_coder".to_string()),
-            ParserSelection::Auto,
-        )),
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+
+    let chat_backend = Arc::new(FakeChatBackend::new().with_parser_selections(
+        ParserSelection::Explicit("qwen3_coder".to_string()),
+        ParserSelection::Auto,
+    ));
+    let (mut app, _engine_task) = test_app_with_chat_and_engine_request_check(
+        |llm| {
+            let text = TextLlm::new(llm, chat_backend.clone())
+                .with_structured_outputs_backend(StructuredOutputBackend::Xgrammar);
+            ChatLlm::new(text, chat_backend)
+        },
+        |_: &EngineCoreRequest| {},
     )
     .await;
-    let mut app = build_router(Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    )));
 
     let mut errors = Vec::new();
     for with_tools in [false, true] {
@@ -6373,6 +6375,53 @@ async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
           "param": "structured_outputs",
           "code": 400
         }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+}
+
+/// The default `auto` backend falls back to guidance for a JSON schema that
+/// xgrammar cannot enforce, like Python's `auto` backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_auto_output_falls_back_for_unsupported_json_schema() {
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+
+    let chat_backend = Arc::new(FakeChatBackend::new());
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        {
+            let chat_backend = chat_backend.clone();
+            move |llm| ChatLlm::from_shared_backend(llm, chat_backend)
+        },
+        |request| {
+            let params = request.sampling_params.as_ref().expect("sampling params");
+            let structured_outputs =
+                params.structured_outputs.as_ref().expect("structured outputs");
+            assert_eq!(
+                structured_outputs.backend,
+                StructuredOutputBackend::Guidance
+            );
+            assert!(structured_outputs.params.constraint.as_json().is_some());
+        },
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "array", "uniqueItems": true},
+                },
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
 }
 
 /// An answer constraint that must sit next to tool calls is a 400 when the

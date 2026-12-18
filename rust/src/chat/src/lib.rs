@@ -374,7 +374,14 @@ impl ChatRequestProcessor {
         let grammar = output_processors[0].build_output_grammar()?;
         // Output grammars are xgrammar structural tags. With another backend the
         // request keeps its own constraint and parsing runs unconstrained.
-        match text_processor.structured_outputs_backend() {
+        let backend = text_processor.structured_outputs_backend_for(
+            text_request
+                .sampling_params
+                .structured_outputs
+                .as_ref()
+                .map(|params| &params.constraint),
+        )?;
+        match backend {
             StructuredOutputBackend::Xgrammar => apply_output_grammar(&mut text_request, grammar)?,
             backend => {
                 if grammar.is_some() {
@@ -440,6 +447,12 @@ impl ChatLlm {
     /// [`TextLlm::with_served_model_name`].
     pub fn with_served_model_name(mut self, served_model_name: impl Into<String>) -> Self {
         self.text = self.text.with_served_model_name(served_model_name);
+        self
+    }
+
+    /// Override the structured-output backend, auto by default.
+    pub fn with_structured_outputs_backend(mut self, backend: StructuredOutputBackend) -> Self {
+        self.text = self.text.with_structured_outputs_backend(backend);
         self
     }
 

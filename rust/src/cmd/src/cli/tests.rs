@@ -1178,11 +1178,11 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
     };
 
     let (backend, python_args) = serve(&[]);
-    assert_eq!(backend, StructuredOutputBackend::Xgrammar);
+    assert_eq!(backend, StructuredOutputBackend::Auto);
     assert!(!python_args.iter().any(|arg| arg == "--structured-outputs-config"));
 
     let (backend, _) = serve(&["--structured-outputs-config", r#"{"backend":"auto"}"#]);
-    assert_eq!(backend, StructuredOutputBackend::Xgrammar);
+    assert_eq!(backend, StructuredOutputBackend::Auto);
 
     let (backend, python_args) = serve(&[
         "--structured-outputs-config",
@@ -1216,7 +1216,7 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
 #[test]
 fn frontend_args_json_reads_python_structured_outputs_config() {
     for (backend, expected) in [
-        ("auto", StructuredOutputBackend::Xgrammar),
+        ("auto", StructuredOutputBackend::Auto),
         ("outlines", StructuredOutputBackend::Outlines),
     ] {
         // The Python supervisor sends the whole config once any field is set.

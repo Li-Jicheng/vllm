@@ -409,9 +409,9 @@ pub struct ServerConfig {
     /// Server-side floor for tool-call structural tags, or `None` for the
     /// tool parser's default level.
     pub tool_strict_level: Option<ToolStrictLevel>,
-    /// Backend that compiles every structured-output constraint. Parser-built
-    /// output grammars are xgrammar structural tags, so chat builds them only
-    /// with xgrammar.
+    /// Backend that compiles structured-output constraints, auto by default.
+    /// Parser-built output grammars are xgrammar structural tags, so chat
+    /// builds them only with xgrammar.
     pub structured_outputs_backend: StructuredOutputBackend,
     /// Chat renderer selection.
     pub renderer: RendererSelection,
@@ -545,8 +545,10 @@ impl ServerConfig {
         if matches!(
             self.tool_strict_level,
             Some(ToolStrictLevel::Function | ToolStrictLevel::Parameter)
-        ) && self.structured_outputs_backend != StructuredOutputBackend::Xgrammar
-        {
+        ) && !matches!(
+            self.structured_outputs_backend,
+            StructuredOutputBackend::Auto | StructuredOutputBackend::Xgrammar
+        ) {
             bail!(
                 "--tool-strict-level other than `auto` requires the xgrammar structured outputs backend"
             );

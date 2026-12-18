@@ -73,6 +73,10 @@ impl Tokenizer for TekkenTokenizer {
     fn is_special_id(&self, token_id: u32) -> bool {
         self.inner.is_special_token(token_id)
     }
+
+    fn supports_guidance(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

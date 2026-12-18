@@ -296,6 +296,10 @@ impl Tokenizer for TestTokenizer {
     fn is_special_id(&self, token_id: u32) -> bool {
         self.id_to_token.get(&token_id).is_some_and(|token| token.kind.is_special())
     }
+
+    fn supports_guidance(&self) -> bool {
+        true
+    }
 }
 
 /// Decode the concatenated `chunks` as the frontend streams them, split back
@@ -353,6 +357,10 @@ impl Tokenizer for PanickingTokenizer {
 
     fn is_special_id(&self, _token_id: u32) -> bool {
         panic!("unexpected tokenizer call: is_special_id")
+    }
+
+    fn supports_guidance(&self) -> bool {
+        panic!("unexpected tokenizer call: supports_guidance")
     }
 
     fn create_decode_stream(

@@ -9,31 +9,80 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 
+mod guidance;
 mod nesting;
 mod xgrammar;
 
 /// Structured-output backend selected for EngineCore grammar compilation.
 ///
 /// Python vLLM stores this in `StructuredOutputsParams._backend` after request
-/// validation. The Rust frontend has no request-level selection: every
-/// request uses the server's configured backend, set when the request is
-/// lowered to [`EngineCoreStructuredOutputsParams`].
+/// validation. `Auto` is the server default (Python's `auto`); it is resolved
+/// to the concrete backend that compiles each request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StructuredOutputBackend {
-    /// The server default. Python's `auto` maps here: the Rust frontend has no
-    /// per-request fallback to another backend.
+    /// The server default, matching Python's `auto`: xgrammar when it can
+    /// enforce the constraint, otherwise guidance or outlines.
     #[default]
-    #[serde(alias = "auto")]
+    Auto,
     Xgrammar,
     Guidance,
     Outlines,
 }
 
 impl StructuredOutputBackend {
+    /// Return the concrete backend for one request's constraint.
+    ///
+    /// `auto` applies Python's `SamplingParams` fallback: xgrammar when it can
+    /// enforce the constraint, otherwise guidance, or outlines when guidance
+    /// cannot enforce the JSON schema. A fixed backend is returned unchanged
+    /// after checking its support. `guidance_tokenizer_supported` mirrors
+    /// `GuidanceBackend.is_tokenizer_supported`.
+    pub fn resolve(
+        self,
+        constraint: &StructuredOutputConstraint,
+        guidance_tokenizer_supported: bool,
+    ) -> Result<Self> {
+        if self != Self::Auto {
+            self.check_supported(constraint)?;
+            return Ok(self);
+        }
+        if Self::Xgrammar.check_supported(constraint).is_ok() {
+            return Ok(Self::Xgrammar);
+        }
+        let skip_guidance = json_schema(constraint)
+            .is_some_and(|schema| guidance::has_unsupported_json_features(&schema));
+        if skip_guidance {
+            Self::Outlines.check_supported(constraint)?;
+            return Ok(Self::Outlines);
+        }
+        if !guidance_tokenizer_supported {
+            return Err(Error::InvalidStructuredOutputsParams {
+                message: "No compatible structured output backend was found for this request. \
+                          XGrammar rejected the constraint, and Guidance does not support this \
+                          tokenizer. Configure a fast tokenizer or select a compatible backend \
+                          explicitly."
+                    .to_string(),
+            });
+        }
+        Self::Guidance.check_supported(constraint)?;
+        Ok(Self::Guidance)
+    }
+
+    /// Return the concrete backend for a request without a structured-output
+    /// constraint. `auto` selects xgrammar, which compiles parser-built output
+    /// grammars; a fixed backend stays unchanged.
+    pub fn for_no_constraint(self) -> Self {
+        match self {
+            Self::Auto => Self::Xgrammar,
+            backend => backend,
+        }
+    }
+
     /// Reject a constraint this backend cannot compile, or would accept but
     /// enforce only in part, as Python's request validation for the backend
-    /// does.
+    /// does. `auto` checks like xgrammar; use [`Self::resolve`] for its
+    /// fallback.
     pub fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
         use StructuredOutputBackend::*;
         use StructuredOutputConstraint::*;
@@ -44,14 +93,8 @@ impl StructuredOutputBackend {
             })
         };
         match (self, constraint) {
-            (Xgrammar, Json(schema)) => {
-                let schema = match schema {
-                    // `StructuredOutputsParams::validate` has already parsed it.
-                    Value::String(schema) => {
-                        Cow::Owned(serde_json::from_str(schema).unwrap_or_default())
-                    }
-                    schema => Cow::Borrowed(schema),
-                };
+            (Xgrammar | Auto, Json(_)) => {
+                let schema = json_schema(constraint).expect("JSON schema constraint");
                 if xgrammar::has_unsupported_json_features(&schema) {
                     return unsupported(
                         "The provided JSON schema contains features not supported by xgrammar.",
@@ -75,6 +118,18 @@ impl StructuredOutputBackend {
             ),
             _ => Ok(()),
         }
+    }
+}
+
+/// The JSON schema of a JSON constraint, parsed from its wire string form when
+/// needed. `StructuredOutputsParams::validate` has already parsed it.
+fn json_schema(constraint: &StructuredOutputConstraint) -> Option<Cow<'_, Value>> {
+    match constraint {
+        StructuredOutputConstraint::Json(Value::String(schema)) => {
+            Some(Cow::Owned(serde_json::from_str(schema).unwrap_or_default()))
+        }
+        StructuredOutputConstraint::Json(schema) => Some(Cow::Borrowed(schema)),
+        _ => None,
     }
 }
 
@@ -227,10 +282,25 @@ pub struct EngineCoreStructuredOutputsParams {
 
 impl EngineCoreStructuredOutputsParams {
     /// Select `backend` for `params`, rejecting constraints that are invalid or
-    /// that the backend cannot enforce.
+    /// that the backend cannot enforce. `auto` is resolved to xgrammar; use
+    /// [`Self::resolve`] to let `auto` fall back with the tokenizer's
+    /// guidance capability.
     pub fn new(params: StructuredOutputsParams, backend: StructuredOutputBackend) -> Result<Self> {
         params.validate()?;
+        let backend = backend.for_no_constraint();
         backend.check_supported(&params.constraint)?;
+        Ok(Self { params, backend })
+    }
+
+    /// Select `configured`'s backend for `params`, applying Python's `auto`
+    /// fallback when xgrammar cannot enforce the constraint.
+    pub fn resolve(
+        params: StructuredOutputsParams,
+        configured: StructuredOutputBackend,
+        guidance_tokenizer_supported: bool,
+    ) -> Result<Self> {
+        params.validate()?;
+        let backend = configured.resolve(&params.constraint, guidance_tokenizer_supported)?;
         Ok(Self { params, backend })
     }
 }
@@ -474,6 +544,109 @@ mod tests {
                     .unwrap_err();
             assert!(error.to_string().contains("not supported by xgrammar"));
         }
+    }
+
+    #[test]
+    fn auto_backend_falls_back_from_unenforceable_json_schemas() {
+        let schema = serde_json::json!({ "type": "array", "uniqueItems": true });
+        for params in [
+            StructuredOutputsParams::json(schema.clone()),
+            StructuredOutputsParams::json(Value::String(schema.to_string())),
+        ] {
+            let selected = EngineCoreStructuredOutputsParams::resolve(
+                params,
+                StructuredOutputBackend::Auto,
+                true,
+            )
+            .unwrap();
+            assert_eq!(selected.backend, StructuredOutputBackend::Guidance);
+            assert_eq!(
+                serde_json::to_value(&selected).unwrap()["_backend"],
+                "guidance"
+            );
+        }
+
+        let pattern_properties = serde_json::json!({
+            "type": "object",
+            "patternProperties": { "^a": {} },
+            "properties": {},
+        });
+        for guidance_supported in [true, false] {
+            let selected = EngineCoreStructuredOutputsParams::resolve(
+                StructuredOutputsParams::json(pattern_properties.clone()),
+                StructuredOutputBackend::Auto,
+                guidance_supported,
+            )
+            .unwrap();
+            assert_eq!(selected.backend, StructuredOutputBackend::Outlines);
+        }
+
+        let supported = EngineCoreStructuredOutputsParams::resolve(
+            StructuredOutputsParams::json(serde_json::json!({ "type": "object" })),
+            StructuredOutputBackend::Auto,
+            true,
+        )
+        .unwrap();
+        assert_eq!(supported.backend, StructuredOutputBackend::Xgrammar);
+    }
+
+    #[test]
+    fn auto_backend_requires_a_guidance_capable_tokenizer() {
+        let unsupported_schema = || {
+            StructuredOutputsParams::json(serde_json::json!({
+                "type": "integer",
+                "multipleOf": 2,
+            }))
+        };
+
+        let error = EngineCoreStructuredOutputsParams::resolve(
+            unsupported_schema(),
+            StructuredOutputBackend::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("No compatible structured output backend was found for this request")
+        );
+
+        // A fixed backend keeps Python's explicit-backend behavior: no fallback.
+        let error = EngineCoreStructuredOutputsParams::resolve(
+            unsupported_schema(),
+            StructuredOutputBackend::Xgrammar,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not supported by xgrammar"));
+    }
+
+    #[test]
+    fn auto_backend_serializes_as_auto_and_preserves_fixed_backends() {
+        assert_eq!(
+            serde_json::to_string(&StructuredOutputBackend::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::from_str::<StructuredOutputBackend>("\"auto\"").unwrap(),
+            StructuredOutputBackend::Auto
+        );
+        assert_eq!(
+            serde_json::from_str::<StructuredOutputBackend>("\"xgrammar\"").unwrap(),
+            StructuredOutputBackend::Xgrammar
+        );
+        assert_eq!(
+            StructuredOutputBackend::default(),
+            StructuredOutputBackend::Auto
+        );
+        assert_eq!(
+            StructuredOutputBackend::Auto.for_no_constraint(),
+            StructuredOutputBackend::Xgrammar
+        );
+        assert_eq!(
+            StructuredOutputBackend::Guidance.for_no_constraint(),
+            StructuredOutputBackend::Guidance
+        );
     }
 
     #[test]

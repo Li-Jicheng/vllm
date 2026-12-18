@@ -1433,7 +1433,7 @@ pub struct ProfilerConfig {
 /// but ignored — they are consumed by the Python engine layer.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StructuredOutputsConfig {
-    /// Backend that compiles every structured-output constraint.
+    /// Backend that compiles structured-output constraints, auto by default.
     #[serde(default)]
     pub backend: StructuredOutputBackend,
     /// Additional Python structured outputs config fields consumed by the
