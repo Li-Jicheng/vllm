@@ -8,33 +8,22 @@ shuffle connector and ColBERT-style 128-dim per-token embeddings.
 Reference: https://huggingface.co/ModernVBERT/colmodernvbert-merged
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable
 
 import torch
 from torch import nn
-from transformers import BatchFeature, ModernVBertConfig
+from transformers import ModernVBertConfig
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
-from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import (
-    MultiModalFieldConfig,
-    MultiModalKwargsItems,
-)
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
-from vllm.multimodal.processing import (
-    BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
-    BaseProcessingInfo,
-    PromptIndexTargets,
-    PromptReplacement,
-    PromptUpdate,
-)
 from vllm.sequence import IntermediateTensors
-from vllm.tokenizers.hf import HfTokenizer
 
+from .idefics3 import (
+    Idefics3DummyInputsBuilder,
+    Idefics3MultiModalProcessor,
+    Idefics3ProcessingInfo,
+)
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLateInteraction,
@@ -103,130 +92,17 @@ class ColModernVBertConnector(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-class ColModernVBertProcessingInfo(BaseProcessingInfo):
+class ColModernVBertProcessingInfo(Idefics3ProcessingInfo):
     def get_hf_config(self) -> ModernVBertConfig:
         return self.ctx.get_hf_config(ModernVBertConfig)
 
-    def get_image_seq_len(self) -> int:
-        config = self.get_hf_config()
-        patches = config.vision_config.image_size // config.vision_config.patch_size
-        return patches**2 // config.pixel_shuffle_factor**2
 
-    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
-        return {"image": None}
-
-    def get_image_size_with_most_features(self) -> ImageSize:
-        config = self.get_hf_config()
-        size = config.vision_config.image_size
-        return ImageSize(width=size, height=size)
-
-    def get_num_image_tokens(
-        self,
-        *,
-        image_width: int,
-        image_height: int,
-    ) -> int:
-        return self.get_image_seq_len()
+class ColModernVBertDummyInputsBuilder(Idefics3DummyInputsBuilder):
+    info: ColModernVBertProcessingInfo
 
 
-class ColModernVBertDummyInputsBuilder(
-    BaseDummyInputsBuilder[ColModernVBertProcessingInfo],
-):
-    def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
-        return ""
-
-    def get_dummy_mm_data(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: MultiModalDummyOptions,
-    ) -> MultiModalDataDict:
-        target_width, target_height = self.info.get_image_size_with_most_features()
-
-        return {
-            "image": self._get_dummy_images(
-                width=target_width,
-                height=target_height,
-                num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
-            )
-        }
-
-
-class ColModernVBertMultiModalProcessor(
-    BaseMultiModalProcessor[ColModernVBertProcessingInfo],
-):
-    def _apply_hf_processor_main(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_kwargs: Mapping[str, object],
-    ) -> BatchFeature:
-        mm_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
-            mm_items, hf_kwargs
-        )
-
-        if not mm_data:
-            return self._finalize_hf_mm_data(mm_data, hf_kwargs, passthrough_data)
-
-        prompt_text = self.dummy_inputs.get_dummy_text(mm_items.get_all_counts())
-
-        tokenizer = self.info.get_tokenizer()
-        assert isinstance(tokenizer, HfTokenizer)
-        text_encoding = tokenizer(
-            prompt_text,
-            return_tensors="pt",
-        )
-        result = BatchFeature(data=dict(text_encoding))
-
-        images = mm_data.get("images")
-        if images:
-            from transformers import Idefics3ImageProcessor
-
-            image_processor = Idefics3ImageProcessor.from_pretrained(
-                self.info.ctx.model_config.model,
-                revision=self.info.ctx.model_config.revision,
-            )
-            image_outputs = image_processor(
-                images=images,
-                do_image_splitting=False,
-                return_tensors="pt",
-            )
-            result.update(image_outputs)
-
-        processed_data = result
-        return self._finalize_hf_mm_data(
-            mm_data, hf_kwargs, passthrough_data, processed_data
-        )
-
-    def _get_mm_fields_config(
-        self,
-        hf_inputs: BatchFeature,
-        hf_processor_mm_kwargs: Mapping[str, object],
-    ) -> Mapping[str, MultiModalFieldConfig]:
-        return dict(
-            pixel_values=MultiModalFieldConfig.batched("image"),
-        )
-
-    def _get_prompt_updates(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
-        out_mm_kwargs: MultiModalKwargsItems,
-    ) -> Sequence[PromptUpdate]:
-        config = self.info.get_hf_config()
-        image_token_id = config.image_token_id
-        num_tokens = self.info.get_image_seq_len()
-
-        def get_replacement(item_idx: int):
-            return [image_token_id] * num_tokens
-
-        return [
-            PromptReplacement(
-                modality="image",
-                target=PromptIndexTargets.start(),
-                replacement=get_replacement,
-            ),
-        ]
+class ColModernVBertMultiModalProcessor(Idefics3MultiModalProcessor):
+    info: ColModernVBertProcessingInfo
 
 
 # ---------------------------------------------------------------------------
@@ -318,11 +194,6 @@ class ColModernVBertForRetrieval(
         self,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        # Idefics3ImageProcessor may return (batch, tiles, C, H, W);
-        # flatten to (batch*tiles, C, H, W) for SiglipVisionModel.
-        if pixel_values.dim() == 5:
-            b, t, c, h, w = pixel_values.shape
-            pixel_values = pixel_values.reshape(b * t, c, h, w)
         vision_outputs = self.vision_model(
             pixel_values.to(dtype=self.vision_model.dtype),
         )
@@ -333,8 +204,10 @@ class ColModernVBertForRetrieval(
         if pixel_values is None:
             return []
         assert isinstance(pixel_values, torch.Tensor)
+        num_patches = kwargs.pop("num_patches")
+        assert isinstance(num_patches, torch.Tensor)
         image_features = self._get_image_features(pixel_values)
-        return list(image_features)
+        return [f.flatten(0, 1) for f in image_features.split(num_patches.tolist())]
 
     # ---- forward ------------------------------------------------------------
 

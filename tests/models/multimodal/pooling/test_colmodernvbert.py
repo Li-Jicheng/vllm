@@ -15,6 +15,7 @@ from vllm.entrypoints.pooling.scoring.utils import compute_maxsim_score
 MODEL_NAME = "ModernVBERT/colmodernvbert-merged"
 COLBERT_DIM = 128
 DTYPE = "half"
+PAGE_PROMPT = "User:<image>Describe the image.<end_of_utterance>\nAssistant:"
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +86,7 @@ def test_colmodernvbert_image_token_embed(colmodernvbert_model, image_assets):
     """Image input produces per-token embeddings including vision tokens."""
     image = image_assets[0].pil_image
     inputs = colmodernvbert_model.get_inputs(
-        [""],
+        [PAGE_PROMPT],
         images=[image],
     )
     req_outputs = colmodernvbert_model.llm.encode(
@@ -98,5 +99,12 @@ def test_colmodernvbert_image_token_embed(colmodernvbert_model, image_assets):
     emb = torch.tensor(outputs[0])
     assert emb.dim() == 2
     assert emb.shape[1] == COLBERT_DIM
-    # Should have at least the image tokens (64 after pixel shuffle)
-    assert emb.shape[0] >= 64
+
+    tokenizer = colmodernvbert_model.llm.get_tokenizer()
+    prompt_ids = req_outputs[0].prompt_token_ids
+    image_tokens = prompt_ids.count(tokenizer.convert_tokens_to_ids("<image>"))
+    fake_image_token_id = tokenizer.convert_tokens_to_ids("<fake_token_around_image>")
+    assert fake_image_token_id in prompt_ids
+    assert image_tokens >= 64
+    assert image_tokens % 64 == 0
+    assert emb.shape[0] == len(prompt_ids)
