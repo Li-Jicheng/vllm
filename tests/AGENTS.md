@@ -14,8 +14,11 @@
   `vllm bench`) and include results in the PR.
 - **Test real objects on the lightest real path.** Construct vLLM objects with
   their real constructors; do not stand them in with `SimpleNamespace` or
-  `MagicMock`, set private attributes, or patch methods to reach a state. Mock
-  only external services. Pick the cheapest setup that exercises the change: a
+  `MagicMock`, set private attributes, or patch methods to reach a state. For
+  `ModelConfig` and `VllmConfig`, use the offline `create_test_model_config()`
+  and `create_test_vllm_config()` factories in `tests/config_utils.py` instead
+  of hand-built config stand-ins or per-file helpers. Mock only external
+  services. Pick the cheapest setup that exercises the change: a
   layer or kernel test does not need `vllm_runner`, and single-rank parallel
   state is enough when parallelism is irrelevant. A fix to user-visible behavior
   needs at least one regression test through `LLM` (`vllm_runner`) or

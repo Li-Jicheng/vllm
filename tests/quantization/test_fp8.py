@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -588,7 +589,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
     ):
         pytest.skip("DeepGEMM MXFP8 BMM requires Blackwell")
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     deepseek_config = DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
