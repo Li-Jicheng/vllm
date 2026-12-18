@@ -87,28 +87,87 @@ all_case_info: list[tuple] = []
     "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
 )
 @pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
-def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
-    """When a token is empty on both sides (both LSE -inf), the 0/0 softmax
-    scales must not surface as NaN in the merged output."""
-    num_tokens, num_heads, head_size = 6, 8, 128
-    prefix_output = torch.zeros(
-        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+@pytest.mark.parametrize("use_fp8", [False, True])
+def test_merge_attn_states_both_empty(merge_fn, output_dtype, use_fp8) -> None:
+    """When a token is empty on both sides (both LSE -inf after +inf
+    normalization), the output must be zero and the LSE -inf regardless of
+    the payload stored in the empty partitions."""
+    num_tokens, num_heads, head_size = 4, 8, 128
+    prefix_output = torch.full(
+        (num_tokens, num_heads, head_size),
+        3.5,
+        device=DEVICE,
+        dtype=output_dtype,
     )
-    prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
-    suffix_output = torch.zeros(
-        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
-    )
-    suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
+    suffix_output = torch.full_like(prefix_output, -1.5)
+    prefix_lse = torch.ones(num_heads, num_tokens, device=DEVICE)
+    suffix_lse = torch.ones(num_heads, num_tokens, device=DEVICE)
 
-    # Tokens 2 and 3 are empty on both sides.
-    empty = slice(2, 4)
-    prefix_lse[:, empty] = float("-inf")
-    suffix_lse[:, empty] = float("-inf")
+    # Token 0: (-inf, -inf); token 1: (+inf, -inf) -> both normalized to -inf.
+    prefix_lse[:, 0:2] = float("-inf")
+    suffix_lse[:, 1] = float("-inf")
+    prefix_lse[:, 1] = float("inf")
+
+    merged_dtype = output_dtype
+    output_scale = None
+    if use_fp8:
+        merged_dtype = current_platform.fp8_dtype()
+        output_scale = torch.tensor([0.05], dtype=torch.float32, device=DEVICE)
+    output = torch.empty(
+        (num_tokens, num_heads, head_size), device=DEVICE, dtype=merged_dtype
+    )
+    output_lse = torch.empty(num_heads, num_tokens, device=DEVICE)
+
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=output_lse,
+        output_scale=output_scale,
+    )
+
+    assert (output[0:2].float() == 0).all()
+    assert torch.isneginf(output_lse[:, 0:2]).all()
+    assert not output.isnan().any()
+    assert not torch.isposinf(output_lse).any()
+
+
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
+def test_merge_attn_states_nan_lse_propagates(merge_fn, output_dtype) -> None:
+    """A NaN LSE paired with an empty partition (-inf) must propagate NaN to
+    both the output and the merged LSE instead of being treated as empty."""
+    num_tokens, num_heads, head_size = 2, 8, 128
+    prefix_output = torch.full(
+        (num_tokens, num_heads, head_size),
+        3.5,
+        device=DEVICE,
+        dtype=output_dtype,
+    )
+    suffix_output = torch.full_like(prefix_output, -1.5)
+    prefix_lse = torch.full((num_heads, num_tokens), float("nan"), device=DEVICE)
+    suffix_lse = torch.full((num_heads, num_tokens), float("-inf"), device=DEVICE)
+    prefix_lse[:, 1] = float("-inf")
+    suffix_lse[:, 1] = float("nan")
 
     output = torch.empty_like(prefix_output)
-    merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
+    output_lse = torch.empty(num_heads, num_tokens, device=DEVICE)
 
-    assert not output.isnan().any()
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=output_lse,
+    )
+
+    assert torch.isnan(output).all()
+    assert torch.isnan(output_lse).all()
 
 
 def generate_markdown_table():

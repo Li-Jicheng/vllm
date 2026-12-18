@@ -103,40 +103,20 @@ __global__ void merge_attn_states_kernel(
   p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
   s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
 
+  const bool both_empty = p_lse == -std::numeric_limits<float>::infinity() &&
+                          s_lse == -std::numeric_limits<float>::infinity();
   const float max_lse = fmaxf(p_lse, s_lse);
 
-  /* In certain edge cases, MLA can produce p_lse = s_lse = -inf;
-     continuing the pipeline then yields NaN. Root cause: with chunked prefill
-     a batch may be split into two chunks; if a request in that batch has no
-     prefix hit, every LSE entry for that request's position is -inf, and at
-     this moment we merge cross-attention at first. For now we simply emit
-     prefix_output (expected to be all zeros) and prefix_lse (-inf) to fix
-     this problem.
+  /* Both normalized LSEs being -inf means both partitions are empty. Emit
+     zeros explicitly instead of copying prefix_output, whose contents are not
+     guaranteed to be zero. NaN LSEs do not enter this branch and propagate
+     through the merge arithmetic.
   */
-  if (std::isinf(max_lse)) {
+  if (both_empty) {
     if (pack_offset < head_size) {
-      input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
-          prefix_head_ptr)[pack_offset / pack_size];
-
-      if constexpr (USE_FP8_OUTPUT) {
-        // Convert prefix values to FP8 (since -inf means no data,
-        // prefix_output is expected to be zeros)
-        output_t o_out_pack[pack_size];
-        float val[pack_size];
-#pragma unroll
-        for (uint i = 0; i < pack_size; ++i) {
-          val[i] =
-              vllm::to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]);
-        }
-        vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
-            o_out_pack, val, fp8_scale_inv);
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] =
-            *reinterpret_cast<output_pack_t*>(o_out_pack);
-      } else {
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] = p_out_pack;
-      }
+      output_pack_t zero_pack = {};
+      reinterpret_cast<output_pack_t*>(
+          output_head_ptr)[pack_offset / pack_size] = zero_pack;
     }
     // We only need to write to output_lse once per head.
     if (output_lse != nullptr && pack_idx == 0) {

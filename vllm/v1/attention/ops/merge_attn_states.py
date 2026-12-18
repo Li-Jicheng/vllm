@@ -110,6 +110,10 @@ def merge_attn_states(
         output_scale: Optional scalar tensor for FP8 static quantization.
             When provided, output must be FP8 dtype.
 
+    Empty partitions (normalized LSE of -inf) contribute no weight. If both
+    partitions are empty, the merged output is zero and the merged LSE is
+    -inf. NaN LSEs are not treated as empty and propagate to the result.
+
     """
     # Both the CUDA and Triton kernels derive the suffix head stride from
     # prefix_output, so suffix_output must share the same head stride.
