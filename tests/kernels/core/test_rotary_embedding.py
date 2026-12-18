@@ -75,3 +75,42 @@ def test_rotary_embedding_opcheck(
             query.flatten(start_dim=-2),
             key.flatten(start_dim=-2) if key is not None else None,
         )
+
+
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_rotary_embedding_non_collapsible_batch_stride(
+    default_vllm_config,
+    dist_init,
+    is_neox_style,
+    dtype,
+):
+    # [B, S, H, D] backed by [S, B, H, D] has stride(0) != S * stride(1).
+    device = "cuda"
+    head_size = 64
+    num_q_heads, num_kv_heads = 4, 2
+    batch_size, seq_len = 2, 3
+    rot = RotaryEmbedding(head_size, head_size, 4096, 10000, is_neox_style, dtype)
+
+    positions = torch.arange(
+        batch_size * seq_len, device=device, dtype=torch.int64
+    ).reshape(batch_size, seq_len)
+    query = torch.randn(
+        seq_len, batch_size, num_q_heads, head_size, device=device, dtype=dtype
+    ).transpose(0, 1)
+    key = torch.randn(
+        seq_len, batch_size, num_kv_heads, head_size, device=device, dtype=dtype
+    ).transpose(0, 1)
+    ref_query, ref_key = rot.forward_native(
+        positions, query.contiguous(), key.contiguous()
+    )
+
+    cos_sin_cache = rot.cos_sin_cache.to(device=device, dtype=dtype)
+    torch.ops._C.rotary_embedding(
+        positions, query, key, head_size, cos_sin_cache, is_neox_style
+    )
+
+    atol, rtol = (3e-2, 2e-2) if dtype == torch.bfloat16 else (1e-5, 1e-5)
+    torch.testing.assert_close(query, ref_query, atol=atol, rtol=rtol)
+    torch.testing.assert_close(key, ref_key, atol=atol, rtol=rtol)

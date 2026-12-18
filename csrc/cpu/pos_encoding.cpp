@@ -1,6 +1,13 @@
 #include "cpu_types.hpp"
 
 namespace {
+inline int64_t token_offset(int token_idx, int64_t seq_len, int64_t seq_stride,
+                            int64_t batch_stride) {
+  const int64_t batch_idx = token_idx / seq_len;
+  return batch_idx * batch_stride +
+         (token_idx - batch_idx * seq_len) * seq_stride;
+}
+
 template <typename scalar_t>
 void rotary_embedding_impl(
     const int64_t* __restrict__ positions,  // [batch_size, seq_len] or
@@ -15,9 +22,10 @@ void rotary_embedding_impl(
     const scalar_t* __restrict__ cos_sin_cache,  // [max_position, 2, rot_dim //
                                                  // 2]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
-    const int64_t query_head_stride, const int64_t key_head_stride,
-    const int num_heads, const int num_kv_heads, const int head_size,
-    const int num_tokens) {
+    const int64_t query_batch_stride, const int64_t key_batch_stride,
+    const int64_t seq_len, const int64_t query_head_stride,
+    const int64_t key_head_stride, const int num_heads, const int num_kv_heads,
+    const int head_size, const int num_tokens) {
   using scalar_vec_t = vec_op::vec_t<scalar_t>;
   constexpr int VEC_ELEM_NUM = scalar_vec_t::get_elem_num();
 
@@ -76,13 +84,17 @@ void rotary_embedding_impl(
 
 #pragma omp parallel for
   for (int token_idx = 0; token_idx < num_tokens; ++token_idx) {
+    const int64_t query_token_offset =
+        token_offset(token_idx, seq_len, query_stride, query_batch_stride);
+    const int64_t key_token_offset =
+        token_offset(token_idx, seq_len, key_stride, key_batch_stride);
     int64_t pos = positions[token_idx];
     const scalar_t* cache_ptr = cos_sin_cache + pos * rot_dim;
 
     for (int i = 0; i < num_heads; ++i) {
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * query_head_stride;
+          query_token_offset + head_idx * query_head_stride;
       compute_loop(token_head, cache_ptr, query);
     }
 
@@ -90,7 +102,7 @@ void rotary_embedding_impl(
       for (int i = 0; i < num_kv_heads; ++i) {
         const int head_idx = i;
         const int64_t token_head =
-            token_idx * key_stride + head_idx * key_head_stride;
+            key_token_offset + head_idx * key_head_stride;
         compute_loop(token_head, cache_ptr, key);
       }
     }
@@ -102,9 +114,10 @@ void rotary_embedding_impl<c10::Half>(
     const int64_t* __restrict__ positions, c10::Half* __restrict__ query,
     c10::Half* __restrict__ key, const c10::Half* __restrict__ cos_sin_cache,
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
-    const int64_t query_head_stride, const int64_t key_head_stride,
-    const int num_heads, const int num_kv_heads, const int head_size,
-    const int num_tokens) {
+    const int64_t query_batch_stride, const int64_t key_batch_stride,
+    const int64_t seq_len, const int64_t query_head_stride,
+    const int64_t key_head_stride, const int num_heads, const int num_kv_heads,
+    const int head_size, const int num_tokens) {
   using scalar_vec_t = vec_op::FP16Vec8;
   constexpr int VEC_ELEM_NUM = scalar_vec_t::get_elem_num();
 
@@ -162,13 +175,17 @@ void rotary_embedding_impl<c10::Half>(
 
 #pragma omp parallel for
   for (int token_idx = 0; token_idx < num_tokens; ++token_idx) {
+    const int64_t query_token_offset =
+        token_offset(token_idx, seq_len, query_stride, query_batch_stride);
+    const int64_t key_token_offset =
+        token_offset(token_idx, seq_len, key_stride, key_batch_stride);
     int64_t pos = positions[token_idx];
     const c10::Half* cache_ptr = cos_sin_cache + pos * rot_dim;
 
     for (int i = 0; i < num_heads; ++i) {
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * query_head_stride;
+          query_token_offset + head_idx * query_head_stride;
       compute_loop(token_head, cache_ptr, query);
     }
 
@@ -176,7 +193,7 @@ void rotary_embedding_impl<c10::Half>(
       for (int i = 0; i < num_kv_heads; ++i) {
         const int head_idx = i;
         const int64_t token_head =
-            token_idx * key_stride + head_idx * key_head_stride;
+            key_token_offset + head_idx * key_head_stride;
         compute_loop(token_head, cache_ptr, key);
       }
     }
@@ -197,9 +214,10 @@ void rotary_embedding_gptj_impl(
     const scalar_t* __restrict__ cos_sin_cache,  // [max_position, 2, rot_dim //
                                                  // 2]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
-    const int64_t query_head_stride, const int64_t key_head_stride,
-    const int num_heads, const int num_kv_heads, const int head_size,
-    const int num_tokens) {
+    const int64_t query_batch_stride, const int64_t key_batch_stride,
+    const int64_t seq_len, const int64_t query_head_stride,
+    const int64_t key_head_stride, const int num_heads, const int num_kv_heads,
+    const int head_size, const int num_tokens) {
   const int embed_dim = rot_dim / 2;
 
 #pragma omp parallel for collapse(2)
@@ -211,7 +229,8 @@ void rotary_embedding_gptj_impl(
       const scalar_t* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * query_head_stride;
+          token_offset(token_idx, seq_len, query_stride, query_batch_stride) +
+          head_idx * query_head_stride;
       scalar_t* head_query = token_head + query;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -243,7 +262,8 @@ void rotary_embedding_gptj_impl(
       const scalar_t* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * key_stride + head_idx * key_head_stride;
+          token_offset(token_idx, seq_len, key_stride, key_batch_stride) +
+          head_idx * key_head_stride;
       scalar_t* head_key = key + token_head;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -268,9 +288,10 @@ void rotary_embedding_gptj_impl<c10::Half>(
     const int64_t* __restrict__ positions, c10::Half* __restrict__ query,
     c10::Half* __restrict__ key, const c10::Half* __restrict__ cos_sin_cache,
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
-    const int64_t query_head_stride, const int64_t key_head_stride,
-    const int num_heads, const int num_kv_heads, const int head_size,
-    const int num_tokens) {
+    const int64_t query_batch_stride, const int64_t key_batch_stride,
+    const int64_t seq_len, const int64_t query_head_stride,
+    const int64_t key_head_stride, const int num_heads, const int num_kv_heads,
+    const int head_size, const int num_tokens) {
   const int embed_dim = rot_dim / 2;
 
 #pragma omp parallel for collapse(2)
@@ -282,7 +303,8 @@ void rotary_embedding_gptj_impl<c10::Half>(
       const c10::Half* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * query_head_stride;
+          token_offset(token_idx, seq_len, query_stride, query_batch_stride) +
+          head_idx * query_head_stride;
       c10::Half* head_query = token_head + query;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -314,7 +336,8 @@ void rotary_embedding_gptj_impl<c10::Half>(
       const c10::Half* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * key_stride + head_idx * key_head_stride;
+          token_offset(token_idx, seq_len, key_stride, key_batch_stride) +
+          head_idx * key_head_stride;
       c10::Half* head_key = key + token_head;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -372,6 +395,9 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
   int seq_dim_idx = positions_ndim - 1;
   int64_t query_stride = query.stride(seq_dim_idx);
   int64_t key_stride = key.has_value() ? key->stride(seq_dim_idx) : 0;
+  int64_t query_batch_stride = query.stride(0);
+  int64_t key_batch_stride = key.has_value() ? key->stride(0) : 0;
+  int64_t seq_len = positions_ndim == 2 ? positions.size(1) : 1;
   // Stride between heads: the head dim of a [..., heads, head_size] tensor,
   // else head_size. Query and key may differ, e.g. in MLA the query is a
   // slice of [num_tokens, num_heads, qk_head_dim] and the key is
@@ -390,15 +416,17 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
               positions.data_ptr<int64_t>(), query.data_ptr<scalar_t>(),
               key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
               cos_sin_cache.data_ptr<scalar_t>(), rot_dim, query_stride,
-              key_stride, query_head_stride, key_head_stride, num_heads,
-              num_kv_heads, head_size, num_tokens);
+              key_stride, query_batch_stride, key_batch_stride, seq_len,
+              query_head_stride, key_head_stride, num_heads, num_kv_heads,
+              head_size, num_tokens);
         } else {
           rotary_embedding_gptj_impl(
               positions.data_ptr<int64_t>(), query.data_ptr<scalar_t>(),
               key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
               cos_sin_cache.data_ptr<scalar_t>(), rot_dim, query_stride,
-              key_stride, query_head_stride, key_head_stride, num_heads,
-              num_kv_heads, head_size, num_tokens);
+              key_stride, query_batch_stride, key_batch_stride, seq_len,
+              query_head_stride, key_head_stride, num_heads, num_kv_heads,
+              head_size, num_tokens);
         }
 
         CPU_KERNEL_GUARD_OUT(rotary_embedding_impl)

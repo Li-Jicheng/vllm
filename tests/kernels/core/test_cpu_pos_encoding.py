@@ -92,6 +92,42 @@ def test_cpu_rotary_embedding(
     torch.testing.assert_close(out_key, ref_key, **TOLERANCES[dtype])
 
 
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_cpu_rotary_embedding_non_collapsible_batch_stride(
+    default_vllm_config, is_neox_style: bool, dtype: torch.dtype
+) -> None:
+    # [B, S, H, D] backed by [S, B, H, D] has stride(0) != S * stride(1), so
+    # the kernel must not flatten the batch and sequence dims.
+    head_size = 64
+    num_q_heads, num_kv_heads = 4, 2
+    batch_size, seq_len = 2, 3
+    rope = get_rope(
+        head_size,
+        max_position=4096,
+        is_neox_style=is_neox_style,
+        rope_parameters={"rope_type": "default", "rope_theta": 1e6},
+        dtype=dtype,
+    )
+    positions = torch.arange(batch_size * seq_len).reshape(batch_size, seq_len)
+    query = torch.randn(
+        seq_len, batch_size, num_q_heads, head_size, dtype=dtype
+    ).transpose(0, 1)
+    key = torch.randn(
+        seq_len, batch_size, num_kv_heads, head_size, dtype=dtype
+    ).transpose(0, 1)
+
+    ref_query, ref_key = rope.forward_native(
+        positions, query.contiguous(), key.contiguous()
+    )
+    # forward_cpu rotates query and key in place.
+    out_query, out_key = rope.forward_cpu(positions, query, key)
+
+    torch.testing.assert_close(out_query, ref_query, **TOLERANCES[dtype])
+    torch.testing.assert_close(out_key, ref_key, **TOLERANCES[dtype])
+
+
 @torch.inference_mode()
 def test_cpu_rotary_embedding_rejects_token_mismatch(default_vllm_config) -> None:
     # A token count that does not match positions must raise instead of
