@@ -104,9 +104,10 @@ def test_merge_attn_states_both_empty(merge_fn, output_dtype, use_fp8) -> None:
     suffix_lse = torch.ones(num_heads, num_tokens, device=DEVICE)
 
     # Token 0: (-inf, -inf); token 1: (+inf, -inf) -> both normalized to -inf.
-    prefix_lse[:, 0:2] = float("-inf")
-    suffix_lse[:, 1] = float("-inf")
+    prefix_lse[:, 0] = float("-inf")
+    suffix_lse[:, 0] = float("-inf")
     prefix_lse[:, 1] = float("inf")
+    suffix_lse[:, 1] = float("-inf")
 
     merged_dtype = output_dtype
     output_scale = None
