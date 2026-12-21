@@ -84,7 +84,7 @@ def _flatten_sampled_kernel(
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
 
 
-@triton.jit(do_not_specialize=["num_logits"])
+@triton.jit(do_not_specialize=["num_logits", "num_tokens", "num_req_states"])
 def _gather_draft_sampled_kernel(
     # [num_logits]
     draft_sampled_ptr,
@@ -105,25 +105,36 @@ def _gather_draft_sampled_kernel(
     # [max_num_reqs]
     num_drafts_ptr,
     num_logits,
+    num_tokens,
+    num_req_states,
     HAS_NUM_DRAFTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     block = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block < num_logits
     token_idx = tl.load(logits_indices_ptr + block, mask=mask)
-    token_id = tl.load(input_ids_ptr + token_idx, mask=mask)
-    pos = tl.load(positions_ptr + token_idx, mask=mask)
+    token_valid = (token_idx >= 0) & (token_idx < num_tokens)
+    token_id = tl.load(input_ids_ptr + token_idx, mask=mask & token_valid, other=-1)
+    pos = tl.load(positions_ptr + token_idx, mask=mask & token_valid, other=0)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + block, mask=mask)
+    req_valid = (req_state_idx >= 0) & (req_state_idx < num_req_states)
     local_pos = tl.load(expanded_local_pos_ptr + block, mask=mask)
-    prefill_len = tl.load(prefill_len_ptr + req_state_idx, mask=mask)
+    prefill_len = tl.load(
+        prefill_len_ptr + req_state_idx, mask=mask & req_valid, other=0
+    )
+    # Out-of-range mapping values are not valid rows: publish them as
+    # placeholders instead of reading past the input or request-state tables.
+    is_placeholder = ~token_valid | ~req_valid
     # Drafts are only proposed after sampling past the prefill, so any draft
     # slots in a step starting within the prefill are placeholders (e.g. the
     # padded first step after a P/D remote KV load).
-    is_placeholder = (local_pos > 0) & (pos - local_pos < prefill_len)
+    is_placeholder |= (local_pos > 0) & (pos - local_pos < prefill_len)
     if HAS_NUM_DRAFTS:
         # So are the slots past the drafts a drafter that stopped early made:
         # draft i sits at local position i + 1.
-        num_drafts = tl.load(num_drafts_ptr + req_state_idx, mask=mask)
+        num_drafts = tl.load(
+            num_drafts_ptr + req_state_idx, mask=mask & req_valid, other=0
+        )
         is_placeholder |= local_pos > num_drafts
     token_id = tl.where(is_placeholder, -1, token_id)
     tl.store(draft_sampled_ptr + block, token_id, mask=mask)
@@ -146,6 +157,13 @@ def gather_draft_sampled(
     (per request state), so are the draft rows past each request's count.
     """
     num_logits = logits_indices.shape[0]
+    assert input_ids.shape == positions.shape
+    assert (
+        expanded_idx_mapping.shape == expanded_local_pos.shape == logits_indices.shape
+    )
+    if num_drafts is not None:
+        assert num_drafts.shape == prefill_len.shape
+    expanded_local_pos = expanded_local_pos.contiguous()
     draft_sampled = input_ids.new_empty(num_logits)
     pos = positions.new_empty(num_logits)
     BLOCK_SIZE = 1024
@@ -160,6 +178,8 @@ def gather_draft_sampled(
         prefill_len,
         num_drafts if num_drafts is not None else prefill_len,
         num_logits,
+        input_ids.shape[0],
+        prefill_len.shape[0],
         HAS_NUM_DRAFTS=num_drafts is not None,
         BLOCK_SIZE=BLOCK_SIZE,
     )
