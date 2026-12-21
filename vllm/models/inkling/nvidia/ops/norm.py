@@ -155,8 +155,13 @@ def add_rmsnorm(
     in-place update of the inputs).
     """
     assert residual.ndim == 2 and delta.ndim == 2, (residual.shape, delta.shape)
+    assert residual.shape == delta.shape, (residual.shape, delta.shape)
+    assert residual.stride(1) == 1, f"{residual.stride()=}"
+    assert delta.stride(1) == 1, f"{delta.stride()=}"
     n_rows, n_cols = residual.shape
-    assert weight.shape[0] == n_cols
+    assert weight.ndim == 1, f"{weight.shape=}"
+    assert weight.shape[0] == n_cols, f"{weight.shape=} {residual.shape=}"
+    assert weight.stride(0) == 1, f"{weight.stride()=}"
     y = torch.empty_like(residual)
     res_out = torch.empty_like(residual)
     if n_rows == 0:
@@ -239,9 +244,20 @@ def embed_rmsnorm(
     `chain_weight` additionally emits `rmsnorm(out, chain_weight)` (the
     first decoder layer's pre-attention norm) as a second output, still one
     launch. Bit-exact vs the unfused module sequence."""
+    assert embed_table.ndim == 2, f"{embed_table.shape=}"
+    assert embed_table.stride(1) == 1, f"{embed_table.stride()=}"
     ids = input_ids.view(-1)
     (T,) = ids.shape
+    assert ids.stride(0) == 1, f"{ids.stride()=}"
     n = embed_table.shape[1]
+    if weight is not None:
+        assert weight.ndim == 1, f"{weight.shape=}"
+        assert weight.shape[0] == n, f"{weight.shape=} {embed_table.shape=}"
+        assert weight.stride(0) == 1, f"{weight.stride()=}"
+    if chain_weight is not None:
+        assert chain_weight.ndim == 1, f"{chain_weight.shape=}"
+        assert chain_weight.shape[0] == n, f"{chain_weight.shape=} {embed_table.shape=}"
+        assert chain_weight.stride(0) == 1, f"{chain_weight.stride()=}"
     out = torch.empty(
         (*input_ids.shape, n), dtype=embed_table.dtype, device=embed_table.device
     )
@@ -333,14 +349,29 @@ def embed_dual_rmsnorm_cat(
     multimodal embeddings at draft prefill); `pre_norm_weight` chains the
     backbone embed_norm in front of the depth embed_norm (bit-exact vs the
     unfused sequence). The concat copies collapse into direct writes."""
+    assert hidden.ndim == 2, f"{hidden.shape=}"
     T, n = hidden.shape
+    assert hidden.stride(1) == 1, f"{hidden.stride()=}"
+    assert hidden_weight.ndim == 1 and hidden_weight.shape[0] == n, hidden_weight.shape
+    assert hidden_weight.stride(0) == 1, f"{hidden_weight.stride()=}"
+    assert embed_weight.ndim == 1 and embed_weight.shape[0] == n, embed_weight.shape
+    assert embed_weight.stride(0) == 1, f"{embed_weight.stride()=}"
+    if pre_norm_weight is not None:
+        assert pre_norm_weight.ndim == 1 and pre_norm_weight.shape[0] == n, (
+            pre_norm_weight.shape
+        )
+        assert pre_norm_weight.stride(0) == 1, f"{pre_norm_weight.stride()=}"
     if embeds is not None:
         assert embeds.shape == hidden.shape
+        assert embeds.stride(1) == 1, f"{embeds.stride()=}"
         src, ids, src_stride = embeds, embeds, embeds.stride(0)
         gather = False
     else:
         assert input_ids is not None and embed_table is not None
         assert input_ids.shape == (T,) and embed_table.shape[1] == n
+        assert input_ids.stride(0) == 1, f"{input_ids.stride()=}"
+        assert embed_table.ndim == 2, f"{embed_table.shape=}"
+        assert embed_table.stride(1) == 1, f"{embed_table.stride()=}"
         src, ids, src_stride = embed_table, input_ids, embed_table.stride(0)
         gather = True
     out = torch.empty((T, 2 * n), dtype=hidden.dtype, device=hidden.device)
@@ -372,6 +403,8 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     assert weight.ndim == 1, f"{weight.shape=}"
     n_rows, n_cols = x.shape
     assert weight.shape[0] == n_cols, f"{weight.shape=} {x.shape=}"
+    assert x.stride(1) == 1, f"{x.stride()=}"
+    assert weight.stride(0) == 1, f"{weight.stride()=}"
     y = torch.empty_like(x)
     rstd = torch.empty((n_rows,), dtype=torch.float32, device=x.device)
 
