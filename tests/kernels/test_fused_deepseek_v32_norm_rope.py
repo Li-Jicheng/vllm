@@ -1122,7 +1122,8 @@ def test_fused_q_triton_supports_large_token_count():
 
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
 @pytest.mark.parametrize("num_tokens", [1, 4, 17, 512])
-def test_fused_eh_norm(num_tokens: int, cfg: ModelConfig):
+@pytest.mark.parametrize("weight_layout", ["contiguous", "strided"])
+def test_fused_eh_norm(num_tokens: int, cfg: ModelConfig, weight_layout: str):
     torch.manual_seed(4)
     dev = "cuda"
     # Mix in a position-0 token to exercise the embeds-zeroing branch.
@@ -1132,6 +1133,13 @@ def test_fused_eh_norm(num_tokens: int, cfg: ModelConfig):
     prev = torch.randn(num_tokens, cfg.hidden, device=dev, dtype=torch.bfloat16)
     ew = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
     hw = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
+    if weight_layout == "strided":
+        ew_pad = torch.empty(2 * cfg.hidden, device=dev, dtype=torch.bfloat16)
+        ew_pad[::2] = ew
+        ew = ew_pad[::2]
+        hw_pad = torch.empty(2 * cfg.hidden, device=dev, dtype=torch.bfloat16)
+        hw_pad[::2] = hw
+        hw = hw_pad[::2]
 
     out = fused_eh_norm(pos, embeds, prev, ew, hw, EPS)
 
