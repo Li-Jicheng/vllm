@@ -370,6 +370,23 @@ def dflash2_score_edges_impl(
     if num_reqs * steps == 0:
         return output
     vocab_size, rank = predecessor_table.shape
+    if successor_table.shape != predecessor_table.shape:
+        raise ValueError(
+            "successor_table must match predecessor_table shape: "
+            f"{tuple(successor_table.shape)} != {tuple(predecessor_table.shape)}"
+        )
+    if unary_logits.shape != candidate_ids.shape:
+        raise ValueError(
+            "unary_logits must match candidate_ids shape: "
+            f"{tuple(unary_logits.shape)} != {tuple(candidate_ids.shape)}"
+        )
+    if hidden.shape != (num_reqs, steps, rank):
+        raise ValueError(
+            f"hidden must have shape {(num_reqs, steps, rank)}, "
+            f"got {tuple(hidden.shape)}"
+        )
+    predecessor_table = predecessor_table.contiguous()
+    successor_table = successor_table.contiguous()
     _dflash2_score_edges_kernel[(num_reqs * steps,)](
         predecessor_table,
         successor_table,
