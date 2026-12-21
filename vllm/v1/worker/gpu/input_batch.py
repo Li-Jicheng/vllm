@@ -593,16 +593,19 @@ def get_num_sampled_and_rejected(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # If single_token, num_sampled is output-only and need not be initialized.
     num_reqs = idx_mapping.shape[0]
-    num_rejected = torch.empty_like(num_sampled)
+    num_sampled_contig = num_sampled.contiguous()
+    num_rejected = torch.empty_like(num_sampled_contig)
     _get_num_sampled_and_rejected_kernel[(num_reqs,)](
-        num_sampled,
+        num_sampled_contig,
         num_rejected,
-        seq_lens,
-        cu_num_logits,
-        idx_mapping,
-        prefill_len,
+        seq_lens.contiguous(),
+        cu_num_logits.contiguous(),
+        idx_mapping.contiguous(),
+        prefill_len.contiguous(),
         IS_SINGLE_TOKEN=single_token,
     )
+    if num_sampled_contig is not num_sampled:
+        num_sampled.copy_(num_sampled_contig)
     return num_sampled, num_rejected
 
 
@@ -789,6 +792,8 @@ def expand_idx_mapping(
     max_expand_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_reqs = idx_mapping.shape[0]
+    idx_mapping = idx_mapping.contiguous()
+    cu_num_logits = cu_num_logits.contiguous()
     expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
     expanded_local_pos = torch.empty(
         total_num_logits, dtype=torch.int32, device=idx_mapping.device
