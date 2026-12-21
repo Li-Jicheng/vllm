@@ -18,13 +18,19 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 # See _gather_initial_states_kernel.
 @triton.jit(
-    do_not_specialize=["state_ptr", "stride_state_batch", "stride_indices"],
+    do_not_specialize=[
+        "state_ptr",
+        "num_state_rows",
+        "stride_state_batch",
+        "stride_indices",
+    ],
     do_not_specialize_on_alignment=["indices_ptr"],
 )
 def _scatter_states_kernel(
     state_ptr,
     src_ptr,
     indices_ptr,
+    num_state_rows,
     stride_state_batch,
     stride_src_batch,
     stride_indices,
@@ -45,8 +51,10 @@ def _scatter_states_kernel(
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     # Padded and dummy rows point at the null block, which every KV cache group
     # shares: sliding-window attention reads it under mask in place of evicted
-    # blocks, so it must not receive state.
+    # blocks, so it must not receive state. Slot indices outside the pool are
+    # dropped as well so a bad index cannot store past the state rows.
     mask = mask & (state_idx != NULL_BLOCK_ID)
+    mask = mask & (state_idx >= 0) & (state_idx < num_state_rows)
     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)
     state_row = tl.multiple_of(state_ptr + state_idx * stride_state_batch, 16)
     tl.store(state_row + offsets, values, mask=mask)
@@ -111,6 +119,7 @@ def scatter_states(
     block_size = min(triton.next_power_of_2(row_size), 1024)
     grid = (triton.cdiv(row_size, block_size), indices.numel())
     return grid, dict(
+        num_state_rows=state.shape[0],
         stride_state_batch=state.stride(0),
         stride_src_batch=src.stride(0),
         stride_indices=indices.stride(0),

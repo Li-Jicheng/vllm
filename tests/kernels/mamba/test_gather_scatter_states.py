@@ -130,3 +130,90 @@ def test_one_variant_for_every_batch_layout():
         now = [len(k.device_caches[dev][0]) for k in kernels]
         assert counts is None or now == counts
         counts = now
+
+
+
+SMALL_ROW = (2, 4)
+SLOTS_SMALL = 8
+PREFIX_ROWS = 2
+CANARY_ROWS = 3
+CANARY = 999.0
+
+
+def _carved_pool(fill):
+    row_size = 2 * 4
+    storage = torch.full(
+        (PREFIX_ROWS + SLOTS_SMALL + CANARY_ROWS, row_size),
+        CANARY,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    storage[PREFIX_ROWS : PREFIX_ROWS + SLOTS_SMALL].fill_(fill)
+    pool = storage[PREFIX_ROWS : PREFIX_ROWS + SLOTS_SMALL].view(
+        SLOTS_SMALL, *SMALL_ROW
+    )
+    return storage, pool
+
+
+def _canary_rows(storage):
+    return torch.cat(
+        [storage[:PREFIX_ROWS], storage[PREFIX_ROWS + SLOTS_SMALL :]], dim=0
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_indices",
+    [[-1], [SLOTS_SMALL], [1, SLOTS_SMALL + 2]],
+    ids=["negative", "past-end", "mixed"],
+)
+def test_scatter_drops_out_of_range_indices(bad_indices):
+    storage, pool = _carved_pool(0.0)
+    src = torch.full(
+        (len(bad_indices), *SMALL_ROW), -3.0, dtype=torch.float32, device="cuda"
+    )
+    indices = torch.tensor(bad_indices, dtype=torch.int32, device="cuda")
+
+    scatter_states(pool, src, indices)
+
+    torch.testing.assert_close(
+        _canary_rows(storage),
+        torch.full_like(_canary_rows(storage), CANARY),
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_indices",
+    [[-1], [SLOTS_SMALL], [1, SLOTS_SMALL + 2]],
+    ids=["negative", "past-end", "mixed"],
+)
+def test_gather_returns_zeros_for_out_of_range_indices(bad_indices):
+    storage, pool = _carved_pool(1.0)
+    indices = torch.tensor(bad_indices, dtype=torch.int32, device="cuda")
+    has = torch.ones(len(bad_indices), dtype=torch.bool, device="cuda")
+
+    out = gather_initial_states(pool, indices, has)
+
+    want = torch.stack(
+        [
+            pool[i] if 0 <= i < SLOTS_SMALL else torch.zeros_like(pool[0])
+            for i in bad_indices
+        ]
+    )
+    torch.testing.assert_close(out, want, atol=0, rtol=0)
+
+
+def test_valid_and_boundary_indices_still_work():
+    storage, pool = _carved_pool(0.0)
+    # Row 0 is NULL_BLOCK_ID, which scatter_states intentionally skips.
+    indices = torch.tensor([1, SLOTS_SMALL - 1], dtype=torch.int32, device="cuda")
+    has = torch.tensor([True, True], dtype=torch.bool, device="cuda")
+
+    want = pool[indices]
+    got = gather_initial_states(pool, indices, has)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    src = torch.full((2, *SMALL_ROW), -1.0, dtype=torch.float32, device="cuda")
+    scatter_states(pool, src, indices)
+    torch.testing.assert_close(pool[indices], src, atol=0, rtol=0)

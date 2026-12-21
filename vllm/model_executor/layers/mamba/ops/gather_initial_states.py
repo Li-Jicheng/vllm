@@ -13,6 +13,7 @@ from vllm.triton_utils import tl, triton
 @triton.jit(
     do_not_specialize=[
         "state_ptr",
+        "num_state_rows",
         "stride_state_batch",
         "stride_indices",
         "stride_has_initial_state",
@@ -24,6 +25,7 @@ def _gather_initial_states_kernel(
     indices_ptr,
     has_initial_state_ptr,
     output_ptr,
+    num_state_rows,
     stride_state_batch,
     stride_indices,
     stride_has_initial_state,
@@ -45,13 +47,14 @@ def _gather_initial_states_kernel(
         has_initial_state_ptr + batch_idx * stride_has_initial_state
     ).to(tl.int1)
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
-    state_idx = tl.where(has_initial_state, state_idx, 0)
+    in_bounds = (state_idx >= 0) & (state_idx < num_state_rows)
+    state_idx = tl.where(has_initial_state & in_bounds, state_idx, 0)
     state_row = state_ptr + state_idx * stride_state_batch
     if state_rows_aligned:
         state_row = tl.multiple_of(state_row, 16)
     values = tl.load(
         state_row + offsets,
-        mask=mask & has_initial_state,
+        mask=mask & has_initial_state & in_bounds,
         other=0.0,
     )
     tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
@@ -94,6 +97,7 @@ def gather_initial_states(
         indices,
         has_initial_state,
         output,
+        state.shape[0],
         state_stride,
         indices.stride(0),
         has_initial_state.stride(0),
