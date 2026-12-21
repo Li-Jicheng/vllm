@@ -39,7 +39,16 @@ def compute_token_to_req_indices(
 
     Reads only the device `query_start_loc`, so it is safe to record in a
     CUDA graph. Tokens at or past `num_mapped_tokens` are mapped to 0.
+    `query_start_loc` and `out` must be 1-D contiguous tensors.
     """
+    assert query_start_loc.stride(0) == 1, (
+        "compute_token_to_req_indices expects a contiguous `query_start_loc` "
+        f"tensor, got stride {query_start_loc.stride(0)}"
+    )
+    assert out.stride(0) == 1, (
+        "compute_token_to_req_indices expects a contiguous `out` tensor, "
+        f"got stride {out.stride(0)}"
+    )
     _token_request_mapping_kernel[((num_tokens + 255) // 256,)](
         query_start_loc,
         out,
