@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import pytest
 import torch
 
@@ -289,3 +291,183 @@ def test_philox_mixed_draft_sampling_caches_unprocessed_logits():
     stored = cache[torch.arange(num_rows, device=DEVICE), cols.long(), :vocab_size]
     assert torch.equal(stored.view(torch.int16), logits.view(torch.int16))
     assert not cache[:, :, -1].any()
+
+
+def _mixed_philox_inputs(num_tokens: int = 8, vocab_size: int = 1024):
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(num_tokens, vocab_size, generator=generator).to(DEVICE)
+    contexts = torch.randint(0, 1000, (4, 8), generator=generator).to(DEVICE)
+    expanded_idx_mapping = (
+        torch.arange(num_tokens, dtype=torch.int64, device=DEVICE) % 4
+    )
+    temperatures = torch.tensor([0.7, 1.3, 0.9, 2.0], device=DEVICE)
+    seeds = torch.tensor([11, 22, 33, 44], dtype=torch.int64, device=DEVICE)
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    skip_mask = torch.ones(num_tokens, dtype=torch.bool, device=DEVICE)
+    return (
+        logits,
+        contexts,
+        expanded_idx_mapping,
+        temperatures,
+        seeds,
+        positions,
+        skip_mask,
+    )
+
+
+requires_triton_device = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu())
+    and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="requires a CUDA-like or XPU accelerator",
+)
+
+
+@requires_triton_device
+def test_philox_gumbel_sample_handles_strided_seeds():
+    (
+        logits,
+        contexts,
+        expanded_idx_mapping,
+        temperatures,
+        seeds,
+        positions,
+        skip_mask,
+    ) = _mixed_philox_inputs()
+    strided_seeds = torch.tensor(
+        [11, -1, 22, -1, 33, -1, 44, -1], dtype=torch.int64, device=DEVICE
+    )[::2]
+    assert torch.equal(strided_seeds, seeds)
+
+    expected = philox_gumbel_sample(
+        logits,
+        contexts,
+        42,
+        skip_mask=skip_mask,
+        expanded_idx_mapping=expanded_idx_mapping,
+        temperatures=temperatures,
+        seeds=seeds,
+        positions=positions,
+    )
+    actual = philox_gumbel_sample(
+        logits,
+        contexts,
+        42,
+        skip_mask=skip_mask,
+        expanded_idx_mapping=expanded_idx_mapping,
+        temperatures=temperatures,
+        seeds=strided_seeds,
+        positions=positions,
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_triton_device
+def test_philox_gumbel_sample_rejects_short_logits_cache_col():
+    (
+        logits,
+        contexts,
+        expanded_idx_mapping,
+        temperatures,
+        seeds,
+        positions,
+        skip_mask,
+    ) = _mixed_philox_inputs()
+    num_tokens, vocab_size = logits.shape
+    cache = torch.zeros(4, 1, vocab_size, dtype=logits.dtype, device=DEVICE)
+    col = torch.zeros(num_tokens - 1, dtype=torch.int64, device=DEVICE)
+
+    with pytest.raises(AssertionError, match="logits cache column"):
+        philox_gumbel_sample(
+            logits,
+            contexts,
+            42,
+            skip_mask=skip_mask,
+            expanded_idx_mapping=expanded_idx_mapping,
+            temperatures=temperatures,
+            seeds=seeds,
+            positions=positions,
+            logits_cache=cache,
+            logits_cache_col=col,
+            logits_cache_source=logits,
+        )
+
+
+@requires_triton_device
+def test_philox_gumbel_sample_skips_out_of_bounds_cache_rows_and_state():
+    (
+        logits,
+        contexts,
+        expanded_idx_mapping,
+        temperatures,
+        seeds,
+        positions,
+        skip_mask,
+    ) = _mixed_philox_inputs()
+    num_tokens, vocab_size = logits.shape
+    rows = 4
+    expanded_idx_mapping = expanded_idx_mapping.clone()
+    expanded_idx_mapping[0] = rows
+    expanded_idx_mapping[3] = rows
+    seeds_backing = torch.cat(
+        [seeds, torch.full((4,), 999, dtype=seeds.dtype, device=DEVICE)]
+    )
+    temperatures_backing = torch.cat(
+        [temperatures, torch.full((4,), 1.5, dtype=temperatures.dtype, device=DEVICE)]
+    )
+    backing = torch.full((2 * rows * vocab_size,), 7.0, device=DEVICE)
+    cache = backing[: rows * vocab_size].view(rows, 1, vocab_size)
+    col = torch.zeros(num_tokens, dtype=torch.int64, device=DEVICE)
+
+    actual = philox_gumbel_sample(
+        logits,
+        contexts,
+        42,
+        skip_mask=skip_mask,
+        expanded_idx_mapping=expanded_idx_mapping,
+        temperatures=temperatures_backing[: seeds.numel()],
+        seeds=seeds_backing[: seeds.numel()],
+        positions=positions,
+        logits_cache=cache,
+        logits_cache_col=col,
+        logits_cache_source=logits,
+    )
+
+    assert actual[0].item() == logits[0].argmax().item()
+    assert torch.all(backing[rows * vocab_size :] == 7.0)
+
+
+@requires_triton_device
+def test_philox_gumbel_sample_skips_out_of_bounds_cache_col():
+    (
+        logits,
+        contexts,
+        expanded_idx_mapping,
+        temperatures,
+        seeds,
+        positions,
+        skip_mask,
+    ) = _mixed_philox_inputs(num_tokens=4, vocab_size=256)
+    vocab_size = logits.shape[1]
+    rows, cols = 4, 2
+    backing = torch.full((rows * cols * vocab_size + vocab_size,), 7.0, device=DEVICE)
+    cache = backing[: rows * cols * vocab_size].view(rows, cols, vocab_size)
+    col = torch.tensor([1, 1, 1, 2], dtype=torch.int64, device=DEVICE)
+
+    philox_gumbel_sample(
+        logits,
+        contexts,
+        42,
+        skip_mask=skip_mask,
+        expanded_idx_mapping=expanded_idx_mapping,
+        temperatures=temperatures,
+        seeds=seeds,
+        positions=positions,
+        logits_cache=cache,
+        logits_cache_col=col,
+        logits_cache_source=logits,
+    )
+
+    assert torch.all(backing[rows * cols * vocab_size :] == 7.0)
+    for row in range(3):
+        torch.testing.assert_close(cache[row, 1], logits[row], rtol=0, atol=0)

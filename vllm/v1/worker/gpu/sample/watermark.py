@@ -659,9 +659,13 @@ def _philox_gumbel_kernel(
     seeds_ptr,
     pos_ptr,
     temp_ptr,
+    num_seeds,
+    num_temperatures,
     logits_cache_ptr,
     logits_cache_stride_0,
     logits_cache_stride_1,
+    num_cache_rows,
+    num_cache_cols,
     logits_cache_col_ptr,
     logits_cache_source_ptr,
     logits_cache_source_stride,
@@ -686,11 +690,13 @@ def _philox_gumbel_kernel(
     if expanded_idx_mapping_ptr is not None:
         req_state_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
         valid_req = req_state_idx >= 0
+    valid_temperature = valid_req & (req_state_idx < num_temperatures)
+    valid_seed = valid_req & (req_state_idx < num_seeds)
 
     row_temperature = None
     if APPLY_TEMPERATURE:
         row_temperature = tl.load(
-            temp_ptr + req_state_idx, mask=valid_req, other=0.0
+            temp_ptr + req_state_idx, mask=valid_temperature, other=0.0
         ).to(tl.float32)
         row_temperature = tl.where(row_temperature == 0, 1.0, row_temperature)
 
@@ -703,21 +709,27 @@ def _philox_gumbel_kernel(
             logits_cache_source_ptr + row * logits_cache_source_stride + candidate,
             mask=mask,
         )
+        valid_cache = (
+            valid_req
+            & (req_state_idx < num_cache_rows)
+            & (col >= 0)
+            & (col < num_cache_cols)
+        )
         tl.store(
             logits_cache_ptr
             + req_state_idx * logits_cache_stride_0
             + col * logits_cache_stride_1
             + candidate,
             cached_logits,
-            mask=mask & valid_req,
+            mask=mask & valid_cache,
         )
 
     if skip_mask_ptr is not None:  # noqa: SIM102
         if tl.load(skip_mask_ptr + row):
-            temp = tl.load(temp_ptr + req_state_idx, mask=valid_req, other=0.0).to(
-                tl.float32
-            )
-            seed = tl.load(seeds_ptr + req_state_idx, mask=valid_req, other=0)
+            temp = tl.load(
+                temp_ptr + req_state_idx, mask=valid_temperature, other=0.0
+            ).to(tl.float32)
+            seed = tl.load(seeds_ptr + req_state_idx, mask=valid_seed, other=0)
             pos = tl.load(pos_ptr + row)
             if logits_cache_ptr is not None:
                 seed = spec_step_seed(seed, col)
@@ -803,6 +815,7 @@ def philox_gumbel_sample(
         raise ValueError("sampling state requires skip_mask")
     if skip_mask is not None and any(value is None for value in sampling_state):
         raise ValueError("skip_mask requires complete sampling state")
+    num_tokens, vocab_size = logits.shape
     if logits_cache is not None:
         if logits_cache_col is None or logits_cache_source is None:
             raise ValueError("logits cache requires its column and source logits")
@@ -822,6 +835,9 @@ def philox_gumbel_sample(
             f"than the sampled logits ({logits.shape[-1]}). Cached logits would be "
             "truncated."
         )
+        assert logits_cache_col.dim() == 0 or logits_cache_col.shape == (num_tokens,), (
+            "logits cache column must be a scalar or have one entry per token"
+        )
     elif logits_cache_col is not None or logits_cache_source is not None:
         raise ValueError("logits cache column and source require logits_cache")
 
@@ -832,14 +848,20 @@ def philox_gumbel_sample(
     if skip_mask is not None:
         skip_mask = skip_mask.contiguous()
     if expanded_idx_mapping is not None:
+        assert expanded_idx_mapping.shape == (num_tokens,), (
+            "expanded_idx_mapping must have one entry per token"
+        )
         expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    if temperatures is not None:
+        temperatures = temperatures.contiguous()
+    if seeds is not None:
+        seeds = seeds.contiguous()
     if positions is not None:
         positions = positions.contiguous()
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     if logits_cache_source is not None and logits_cache_source.stride(-1) != 1:
         logits_cache_source = logits_cache_source.contiguous()
-    num_tokens, vocab_size = logits.shape
     block_size = 1024
     num_blocks = triton.cdiv(vocab_size, block_size)
     local_argmax = logits.new_empty(num_tokens, num_blocks, dtype=torch.int64)
@@ -862,9 +884,13 @@ def philox_gumbel_sample(
         seeds,
         positions,
         temperatures,
+        seeds.numel() if seeds is not None else 0,
+        temperatures.numel() if temperatures is not None else 0,
         logits_cache,
         logits_cache.stride(0) if logits_cache is not None else 0,
         logits_cache.stride(1) if logits_cache is not None else 0,
+        logits_cache.size(0) if logits_cache is not None else 0,
+        logits_cache.size(1) if logits_cache is not None else 0,
         logits_cache_col,
         logits_cache_source,
         logits_cache_source.stride(0) if logits_cache_source is not None else 0,
@@ -1091,6 +1117,8 @@ def draft_philox_gumbel_sample(
         "context deduplication requires all_token_ids and total_lens"
     )
     logits = logits.view(num_reqs, num_steps, vocab_size)
+    temperatures = temperatures.contiguous()
+    seeds = seeds.contiguous()
     # Step-major copies, so each step reads contiguous per-request slices.
     expanded_idx_mapping, positions, logits_cache_col = (
         tensor.view(num_reqs, num_steps).t().contiguous()
@@ -1154,9 +1182,13 @@ def draft_philox_gumbel_sample(
             seeds,
             positions[step],
             temperatures,
+            seeds.numel(),
+            temperatures.numel(),
             logits_cache,
             logits_cache.stride(0),
             logits_cache.stride(1),
+            logits_cache.size(0),
+            logits_cache.size(1),
             logits_cache_col[step],
             logits[:, step],
             logits.stride(0),
