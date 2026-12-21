@@ -31,6 +31,7 @@ def index_rope_kernel(
     stride_kt,
     stride_pos,
     stride_cache,
+    cache_rows,
     HALF: tl.constexpr,
     CACHE_HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
@@ -42,6 +43,9 @@ def index_rope_kernel(
     h = pid % (H + 1)
 
     pos = tl.load(positions_ptr + t * stride_pos)
+    # Clamp out-of-range positions to a valid cache row instead of reading past
+    # the table.
+    pos = tl.minimum(tl.maximum(pos, 0), cache_rows - 1)
     offs = tl.arange(0, BLOCK_HALF)
     mask = offs < HALF
     cos = tl.load(
@@ -97,6 +101,7 @@ def index_rope(
     assert index_q.stride(2) == 1 and index_k.stride(1) == 1
     assert index_k.shape[0] == T and index_k.shape[1] == D
     assert cos_sin_cache.stride(1) == 1
+    assert cos_sin_cache.shape[0] > 0
     half = rope_dim // 2
     cache_half = cos_sin_cache.shape[1] // 2
     index_rope_kernel[(T * (H + 1),)](
@@ -110,6 +115,7 @@ def index_rope(
         index_k.stride(0),
         positions.stride(0),
         cos_sin_cache.stride(0),
+        cos_sin_cache.shape[0],
         HALF=half,
         CACHE_HALF=cache_half,
         BLOCK_HALF=triton.next_power_of_2(half),
