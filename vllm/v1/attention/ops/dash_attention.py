@@ -107,9 +107,11 @@ def _meta(
     B: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
+    NUM_PAGES,
 ):
     # A large per-layer KV allocation exceeds the signed int32 element range.
     block = tl.load(T + row * TS + pos // B, valid, 0).to(tl.int64)
+    block = tl.minimum(tl.maximum(block, 0), NUM_PAGES - 1)
     ptr = C + block * CB + H * CH + pos % B * CT + D + field
     b0 = tl.load(ptr, valid, 0).to(tl.uint32)
     b1 = tl.load(ptr + 1, valid, 0).to(tl.uint32)
@@ -134,20 +136,37 @@ def _coordinates(
     H: tl.constexpr,
     D: tl.constexpr,
     MAX_LEN: tl.constexpr,
+    NUM_PAGES,
+    MAX_TOKENS,
 ):
     row = tl.program_id(0)
-    pos = tl.load(Lens + row) - 1
+    pos = tl.minimum(tl.load(Lens + row), MAX_TOKENS) - 1
     valid = (pos > 0) & (tl.load(Slots + row) >= 0)
-    old_tok = _meta(C, T, row, pos - 1, 2, valid, CB, CH, CT, TS, B, H, D)
-    old_page = _meta(C, T, row, pos - 1, 6, valid, CB, CH, CT, TS, B, H, D)
-    pages = _meta(C, T, row, pos - 1, 10, valid, CB, CH, CT, TS, B, H, D)
-    old_query = _meta(C, T, row, pos - 1, 14, valid, CB, CH, CT, TS, B, H, D)
+    old_tok = _meta(C, T, row, pos - 1, 2, valid, CB, CH, CT, TS, B, H, D, NUM_PAGES)
+    old_page = _meta(C, T, row, pos - 1, 6, valid, CB, CH, CT, TS, B, H, D, NUM_PAGES)
+    pages = _meta(C, T, row, pos - 1, 10, valid, CB, CH, CT, TS, B, H, D, NUM_PAGES)
+    old_query = _meta(
+        C, T, row, pos - 1, 14, valid, CB, CH, CT, TS, B, H, D, NUM_PAGES
+    )
     pages = tl.minimum(tl.maximum(pages, 1), MAX_LEN - 1)
     old_page = tl.minimum(tl.maximum(old_page, 0), pages)
     is_page = tl.load(Roles + row) == 2
     page = tl.where(is_page, tl.minimum(old_page + 1, pages), old_page)
     count = _meta(
-        C, T, row, page, 18, valid & is_page & (page <= pos), CB, CH, CT, TS, B, H, D
+        C,
+        T,
+        row,
+        page,
+        18,
+        valid & is_page & (page <= pos),
+        CB,
+        CH,
+        CT,
+        TS,
+        B,
+        H,
+        D,
+        NUM_PAGES,
     )
     tok = tl.where(is_page, count, tl.where(valid, old_tok + 1, 0))
     query = tl.where(valid, old_query, -1) + is_page.to(tl.int32)
@@ -264,25 +283,29 @@ def _scores(
     NB: tl.constexpr,
     RSWA: tl.constexpr,
     CACHED: tl.constexpr,
+    NUM_PAGES,
+    MAX_TOKENS,
 ):
     row, block_id = tl.program_id(0), tl.program_id(1)
-    length = tl.load(Lens + row)
+    length = tl.minimum(tl.load(Lens + row), MAX_TOKENS)
     pos = length - 1
     score = -1.0e9
     candidate = False
     prefix = length
     if RSWA:
-        prefix = tl.load(Prefix + row)
+        prefix = tl.minimum(tl.load(Prefix + row), MAX_TOKENS)
     if (block_id <= pos // BS - LOCAL_BLOCKS) & (block_id * BS < prefix):
         p = block_id * BS + tl.arange(0, BS)
         d = tl.arange(0, D)
         block = tl.load(T + row * TS + p // B, p < prefix, 0).to(tl.int64)
+        block = tl.minimum(tl.maximum(block, 0), NUM_PAGES - 1)
         ptr = C + block * CB + H * CH + p % B * CT
         if CACHED and RSWA and (block_id + 1) * BS <= prefix:
             byte = tl.arange(0, 4)
             index = d[:, None] * 4 + byte[None, :]
             summary_pos = block_id * BS + index // (D - 32)
             physical = tl.load(T + row * TS + summary_pos // B).to(tl.int64)
+            physical = tl.minimum(tl.maximum(physical, 0), NUM_PAGES - 1)
             summary_ptr = C + physical * CB + H * CH + summary_pos % B * CT
             encoded = tl.load(summary_ptr + D + 32 + index % (D - 32))
             bits = tl.sum(encoded.to(tl.uint32) << (byte[None, :] * 8), 1)
@@ -302,7 +325,9 @@ def _scores(
         score = tl.sum(summary * iq, 0) * (1.0 / math.sqrt(D))
         score = tl.minimum(tl.maximum(score, -1e4), 1e4)
         role = tl.load(ptr + D, p < prefix, 0)
-        image_page = _meta(C, T, row, p, 14, p < prefix, CB, CH, CT, TS, B, H, D)
+        image_page = _meta(
+            C, T, row, p, 14, p < prefix, CB, CH, CT, TS, B, H, D, NUM_PAGES
+        )
         qp = tl.load(Coords + row * 4 + 3)
         candidate = (
             tl.sum(((role == 1) & (image_page == qp) & (qp >= 0)).to(tl.int32), 0) > 0
@@ -313,6 +338,15 @@ def _scores(
 
 def cache_dash_prefill(k, v, ik, roles, slots, cache, sp, head_cls=None):
     """Store rotated keys and integer page state in one auxiliary KV head."""
+    b = cache.shape[2]
+    num_slots = cache.shape[0] * b
+    if slots.numel():
+        lo, hi = int(slots.min()), int(slots.max())
+        if lo < 0 or hi >= num_slots:
+            raise ValueError(
+                f"cache_dash_prefill: slots must lie in [0, {num_slots}), "
+                f"got [{lo}, {hi}]"
+            )
     tok, page, _, query_page = page_coordinates(roles)
     num_pages = int(page.max())
     last_image = torch.where(roles == 1)[0][-1]
@@ -333,7 +367,6 @@ def cache_dash_prefill(k, v, ik, roles, slots, cache, sp, head_cls=None):
     packed[:, h, dim] = roles
     packed[:, h, dim + 2 : dim + 18] = encoded
     packed[: num_pages + 1, h, dim + 18 : dim + 22] = counts
-    b = cache.shape[2]
     cache[slots // b, :, slots % b] = packed
     if head_cls is not None:
         bs = int(sp["sparse_block_size"])
@@ -377,11 +410,13 @@ def _gather_segments(
     K: tl.constexpr,
     WIDTH: tl.constexpr,
     RSWA: tl.constexpr,
+    NUM_PAGES,
+    MAX_TOKENS,
 ):
     row, group, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    length = tl.load(L + row)
+    length = tl.minimum(tl.load(L + row), MAX_TOKENS)
     active = (length > 0) & (tl.load(S + row) >= 0)
-    prefix = tl.load(P + row) if RSWA else length
+    prefix = tl.minimum(tl.load(P + row), MAX_TOKENS) if RSWA else length
     if group < K:
         start = tl.load(INDICES + row * K + group).to(tl.int32) * BS
         valid = tl.load(VALID + row * K + group)
@@ -403,6 +438,7 @@ def _gather_segments(
     pos = start + x
     live = x < used
     block = tl.load(T + row * TS + pos // B, live, 0).to(tl.int64)
+    block = tl.minimum(tl.maximum(block, 0), NUM_PAGES - 1)
     ptr = C + block[:, None] * CB + head * CH + (pos % B)[:, None] * CT + d[None]
     key = tl.load(ptr, live[:, None], 0)
     value = tl.load(ptr + D, live[:, None], 0)
@@ -428,6 +464,8 @@ def _prefill_metadata(
     H: tl.constexpr,
     D: tl.constexpr,
     BS: tl.constexpr,
+    NUM_PAGES,
+    MAX_TOKENS,
 ):
     row = tl.program_id(0)
     count = -tl.load(Positions + 3 * PS + row) - 1
@@ -438,14 +476,16 @@ def _prefill_metadata(
         byte = tl.arange(0, 4)
         if tl.load(Positions + row) == 0:
             count_block = tl.load(T + row * TS + page // B).to(tl.int64)
+            count_block = tl.minimum(tl.maximum(count_block, 0), NUM_PAGES - 1)
             count_ptr = C + count_block * CB + H * CH + page % B * CT
             tl.store(
                 count_ptr + D + 18 + byte, (count.to(tl.uint32) >> (byte * 8)) & 255
             )
-        length = tl.load(Lens + row)
+        length = tl.minimum(tl.load(Lens + row), MAX_TOKENS)
         if length % BS == 0:
             p = length - BS + tl.arange(0, BS)
             block = tl.load(T + row * TS + p // B).to(tl.int64)
+            block = tl.minimum(tl.maximum(block, 0), NUM_PAGES - 1)
             ptr = C + block * CB + H * CH + p % B * CT
             d = tl.arange(0, D)
             keys = tl.load(ptr[:, None] + d[None, :]).to(tl.float32)
@@ -454,11 +494,86 @@ def _prefill_metadata(
             index = d[:, None] * 4 + byte[None, :]
             p = length - BS + index // (D - 32)
             block = tl.load(T + row * TS + p // B).to(tl.int64)
+            block = tl.minimum(tl.maximum(block, 0), NUM_PAGES - 1)
             dest = C + block * CB + H * CH + p % B * CT
             tl.store(
                 dest + D + 32 + index % (D - 32),
                 (bits[:, None] >> (byte[None, :] * 8)) & 255,
             )
+
+
+def _is_stream_capturing() -> bool:
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _check_prefill_inputs(cache, block_table, slots, length):
+    """Reject out-of-pool slots, page ids, and lengths on the host path."""
+    if _is_stream_capturing():
+        return
+    num_pages = cache.shape[0]
+    b = cache.shape[2]
+    if slots.numel():
+        hi = int(slots.max())
+        if hi >= num_pages * b:
+            raise ValueError(f"slots must lie below {num_pages * b}, got max {hi}")
+    width = block_table.shape[1]
+    if length > width * b:
+        raise ValueError(f"length {length} exceeds block_table capacity {width * b}")
+    used_blocks = (length + b - 1) // b
+    if used_blocks:
+        ids = block_table[:, :used_blocks].to(torch.int64)
+        lo, hi = int(ids.min()), int(ids.max())
+        if lo < 0 or hi >= num_pages:
+            raise ValueError(
+                f"block_table page ids must lie in [0, {num_pages}), got [{lo}, {hi}]"
+            )
+
+
+def _check_decode_inputs(cache, block_table, slots, seq_lens, max_tokens):
+    """Reject out-of-pool slots/page ids and seq_lens past the written cache."""
+    if _is_stream_capturing():
+        return
+    num_pages = cache.shape[0]
+    b = cache.shape[2]
+    if slots.numel():
+        hi = int(slots.max())
+        if hi >= num_pages * b:
+            raise ValueError(f"slots must lie below {num_pages * b}, got max {hi}")
+    n = seq_lens.shape[0]
+    width = block_table.shape[1]
+    seq = seq_lens[:n].to(torch.int64)
+    if seq.numel():
+        lo, hi = int(seq.min()), int(seq.max())
+        if lo < 0 or hi > max_tokens:
+            raise ValueError(
+                f"seq_lens must lie in [0, {max_tokens}], got [{lo}, {hi}]"
+            )
+    if width == 0:
+        return
+    cols = torch.arange(width, device=block_table.device)[None, :]
+    used = cols < ((seq.clamp(min=1) + b - 1) // b)[:, None]
+    ids = torch.where(used, block_table[:n].to(torch.int64), 0)
+    lo, hi = int(ids.min()), int(ids.max())
+    if lo < 0 or hi >= num_pages:
+        raise ValueError(
+            f"block_table page ids must lie in [0, {num_pages}), got [{lo}, {hi}]"
+        )
+    # Every written cache slot stores a page count >= 1; a slot never written
+    # holds zeros. Reject a seq_len whose previous token slot is unwritten.
+    dim = cache.shape[3] // 2
+    h = cache.shape[1] - 1
+    has_prev = seq >= 2
+    prev = (seq - 2).clamp(min=0)
+    rows = torch.arange(n, device=block_table.device)
+    page = block_table[rows, (prev // b).clamp(max=width - 1)].to(torch.int64)
+    meta = cache[page, h, prev % b, dim + 10 : dim + 14].float().to(torch.int64)
+    pages = meta[:, 0] | (meta[:, 1] << 8) | (meta[:, 2] << 16) | (meta[:, 3] << 24)
+    bad = has_prev & (pages == 0)
+    if bool(bad.any()):
+        idx = int(torch.where(bad)[0][0])
+        raise ValueError(
+            f"seq_lens[{idx}]={int(seq[idx])} exceeds the written cache tokens"
+        )
 
 
 def paged_dash_prefill(
@@ -481,6 +596,9 @@ def paged_dash_prefill(
 ):
     """Extend a prompt using paged history and full-prompt page coordinates."""
     n, h, dim = k.shape
+    b = cache.shape[2]
+    max_tokens = min(length, block_table.shape[1] * b)
+    _check_prefill_inputs(cache, block_table, slots, length)
     page = torch.minimum(positions[1], positions[2])
     coords = torch.stack((positions[0], page, positions[2], positions[1] - 1), -1).to(
         torch.int32
@@ -529,6 +647,8 @@ def paged_dash_prefill(
         h,
         dim,
         int(sp["sparse_block_size"]),
+        cache.shape[0],
+        max_tokens,
         num_warps=4,
     )
     output = torch.empty_like(q)
@@ -580,6 +700,12 @@ def paged_dash_decode(
     n, nh, dim = q.shape
     h = k.shape[1]
     b = cache.shape[2]
+    if block_table.shape[0] < n or seq_lens.shape[0] < n or slots.shape[0] < n:
+        raise ValueError(
+            "block_table, seq_lens and slots must have one entry per request"
+        )
+    max_tokens = min(max_model_len, block_table.shape[1] * b)
+    _check_decode_inputs(cache, block_table, slots, seq_lens, max_tokens)
     cb, ch, ct, _ = cache.stride()
     ts = block_table.stride(0)
     coords = torch.empty((n, 4), dtype=torch.int32, device=q.device)
@@ -598,6 +724,8 @@ def paged_dash_decode(
         h,
         dim,
         max_model_len,
+        cache.shape[0],
+        max_tokens,
     )
     if positions is not None:
         page = torch.minimum(positions[1], positions[2])
@@ -646,6 +774,8 @@ def paged_dash_decode(
             h,
             dim,
             int(sp["sparse_block_size"]),
+            cache.shape[0],
+            max_tokens,
             num_warps=4,
         )
     return _paged_dash_attention(
@@ -689,6 +819,8 @@ def _paged_dash_attention(
     ts = block_table.stride(0)
     bs = int(sp["sparse_block_size"])
     nb = triton.cdiv(max_model_len, bs)
+    num_pages = cache.shape[0]
+    max_tokens = min(max_model_len, block_table.shape[1] * b)
     scores = torch.empty((n, nb), device=q.device, dtype=torch.float32)
     candidate = torch.empty((n, nb), device=q.device, dtype=torch.bool)
     _scores[(n, nb)](
@@ -714,6 +846,8 @@ def _paged_dash_attention(
         nb,
         prefix_lens is not None,
         cached_summaries,
+        num_pages,
+        max_tokens,
         num_warps=4,
     )
     indices, bias, valid = route_blocks(scores, candidate, sp, layer_idx)
@@ -748,6 +882,8 @@ def _paged_dash_attention(
         topk,
         triton.next_power_of_2(max(bs, local)),
         prefix_lens is not None,
+        num_pages,
+        max_tokens,
     )
     return flash_dash_attention(q, keys, values, used, bias, backend, bs, local)
 
