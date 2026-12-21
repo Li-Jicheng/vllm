@@ -971,6 +971,39 @@ void moe_lora_align_block_size(
   const int topk_num = topk_ids.size(1);
 
   STD_TORCH_CHECK(block_size > 0, "block_size should be greater than 0. ");
+  STD_TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
+  STD_TORCH_CHECK(token_lora_mapping.is_contiguous(),
+                  "token_lora_mapping must be contiguous");
+  STD_TORCH_CHECK(sorted_token_ids.is_contiguous(),
+                  "sorted_token_ids must be contiguous");
+  STD_TORCH_CHECK(expert_ids.is_contiguous(), "expert_ids must be contiguous");
+  STD_TORCH_CHECK(num_tokens_post_pad.is_contiguous(),
+                  "num_tokens_post_pad must be contiguous");
+  STD_TORCH_CHECK(adapter_enabled.is_contiguous(),
+                  "adapter_enabled must be contiguous");
+  STD_TORCH_CHECK(lora_ids.is_contiguous(), "lora_ids must be contiguous");
+  STD_TORCH_CHECK(
+      sorted_token_ids.numel() >= max_loras * max_num_tokens_padded,
+      "sorted_token_ids must have at least max_loras * max_num_tokens_padded "
+      "elements");
+  STD_TORCH_CHECK(
+      expert_ids.numel() >= max_loras * max_num_m_blocks,
+      "expert_ids must have at least max_loras * max_num_m_blocks elements");
+  STD_TORCH_CHECK(num_tokens_post_pad.numel() >= max_loras,
+                  "num_tokens_post_pad must have at least max_loras elements");
+  STD_TORCH_CHECK(adapter_enabled.numel() >= max_loras,
+                  "adapter_enabled must have at least max_loras elements");
+  STD_TORCH_CHECK(lora_ids.numel() >= max_loras + 1,
+                  "lora_ids must have at least max_loras + 1 elements");
+  STD_TORCH_CHECK(token_lora_mapping.numel() >= topk_ids.size(0),
+                  "token_lora_mapping must have at least topk_ids.size(0) "
+                  "elements");
+  if (maybe_expert_map.has_value()) {
+    STD_TORCH_CHECK(maybe_expert_map->is_contiguous(),
+                    "expert_map must be contiguous");
+    STD_TORCH_CHECK(maybe_expert_map->numel() >= num_experts,
+                    "expert_map must have at least num_experts elements");
+  }
 
   int device_max_shared_mem;
   int dev = topk_ids.get_device_index();

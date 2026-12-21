@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+import re
 
 import pytest
 import torch
@@ -135,7 +136,7 @@ SENTINEL_TOKEN = -7
 SENTINEL_NPAD = -13
 
 
-def _build_and_run_align(
+def _build_align_inputs(
     *,
     num_lora_tokens,
     num_base_tokens,
@@ -147,10 +148,8 @@ def _build_and_run_align(
     disabled_slots=(),
     seed=1,
 ):
-    """Build inputs the way `LoRAKernelMeta.prepare_tensors` does, run
-    `moe_lora_align_block_size`, and return a dict of result tensors plus
-    derived sizes. Output buffers are pre-filled with `SENTINEL_*` so
-    callers can assert which slots the kernel did / did not touch.
+    """Build inputs the way `LoRAKernelMeta.prepare_tensors` does and return
+    the argument dict for `moe_lora_align_block_size` without running it.
 
     Tokens are assigned to LoRA slot 0 (first `num_lora_tokens`) then -1
     (remaining `num_base_tokens`), matching the "mixed base + 1 LoRA"
@@ -214,29 +213,77 @@ def _build_and_run_align(
         (max_loras,), SENTINEL_NPAD, dtype=torch.int32, device=DEVICE_TYPE
     )
 
-    ops.moe_lora_align_block_size(
-        topk_ids,
-        token_lora_mapping,
-        num_experts,
-        block_size,
-        max_loras,
-        max_num_tokens_padded,
-        max_num_m_blocks,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_pad,
-        adapter_enabled,
-        lora_ids,
-    )
-
     return {
-        "lora_ids": lora_ids,
+        "topk_ids": topk_ids,
+        "token_lora_mapping": token_lora_mapping,
+        "num_experts": num_experts,
+        "block_size": block_size,
+        "max_loras": max_loras,
+        "max_num_tokens_padded": max_num_tokens_padded,
+        "max_num_m_blocks": max_num_m_blocks,
         "sorted_token_ids": sorted_token_ids,
         "expert_ids": expert_ids,
         "num_tokens_post_pad": num_tokens_post_pad,
-        "max_num_tokens_padded": max_num_tokens_padded,
-        "block_size": block_size,
-        "max_loras": max_loras,
+        "adapter_enabled": adapter_enabled,
+        "lora_ids": lora_ids,
+        "expert_map": None,
+    }
+
+
+def _run_align(inputs):
+    ops.moe_lora_align_block_size(
+        inputs["topk_ids"],
+        inputs["token_lora_mapping"],
+        inputs["num_experts"],
+        inputs["block_size"],
+        inputs["max_loras"],
+        inputs["max_num_tokens_padded"],
+        inputs["max_num_m_blocks"],
+        inputs["sorted_token_ids"],
+        inputs["expert_ids"],
+        inputs["num_tokens_post_pad"],
+        inputs["adapter_enabled"],
+        inputs["lora_ids"],
+        inputs["expert_map"],
+    )
+
+
+def _build_and_run_align(
+    *,
+    num_lora_tokens,
+    num_base_tokens,
+    max_loras,
+    num_experts=64,
+    topk_num=6,
+    block_size=16,
+    lora_ids_override=None,
+    disabled_slots=(),
+    seed=1,
+):
+    """Build inputs, run `moe_lora_align_block_size`, and return a dict of
+    result tensors plus derived sizes. Output buffers are pre-filled with
+    `SENTINEL_*` so callers can assert which slots the kernel did / did not
+    touch."""
+    inputs = _build_align_inputs(
+        num_lora_tokens=num_lora_tokens,
+        num_base_tokens=num_base_tokens,
+        max_loras=max_loras,
+        num_experts=num_experts,
+        topk_num=topk_num,
+        block_size=block_size,
+        lora_ids_override=lora_ids_override,
+        disabled_slots=disabled_slots,
+        seed=seed,
+    )
+    _run_align(inputs)
+    return {
+        "lora_ids": inputs["lora_ids"],
+        "sorted_token_ids": inputs["sorted_token_ids"],
+        "expert_ids": inputs["expert_ids"],
+        "num_tokens_post_pad": inputs["num_tokens_post_pad"],
+        "max_num_tokens_padded": inputs["max_num_tokens_padded"],
+        "block_size": inputs["block_size"],
+        "max_loras": inputs["max_loras"],
     }
 
 
@@ -340,6 +387,138 @@ def test_moe_lora_align_block_size_lora_id_oob_guard():
     assert out["num_tokens_post_pad"][0].item() != SENTINEL_NPAD, (
         "real LoRA slot 0 was skipped by the align kernel"
     )
+
+
+def test_moe_lora_align_block_size_rejects_strided_sorted_token_ids():
+    """Regression test for issue #76288: `sorted_token_ids` is written through
+    flat offsets, so a step-2 view must be rejected before launch instead of
+    clobbering the odd cells of its parent buffer."""
+    inputs = _build_align_inputs(
+        num_lora_tokens=8, num_base_tokens=0, max_loras=2
+    )
+    view_len = inputs["sorted_token_ids"].numel()
+    parent = torch.full(
+        (2 * view_len,), SENTINEL_TOKEN, dtype=torch.int32, device=DEVICE_TYPE
+    )
+    strided = parent[::2]
+    strided.copy_(inputs["sorted_token_ids"])
+    inputs["sorted_token_ids"] = strided
+
+    with pytest.raises(RuntimeError, match="sorted_token_ids must be contiguous"):
+        _run_align(inputs)
+    assert (parent[1::2] == SENTINEL_TOKEN).all().item(), (
+        "kernel launched and wrote outside the strided view"
+    )
+
+    # A contiguous view with a non-zero storage offset is legal and must run.
+    control = _build_align_inputs(
+        num_lora_tokens=8, num_base_tokens=0, max_loras=2
+    )
+    offset_parent = torch.full(
+        (2 * view_len,), SENTINEL_TOKEN, dtype=torch.int32, device=DEVICE_TYPE
+    )
+    offset_view = offset_parent[view_len:]
+    control["sorted_token_ids"] = offset_view
+    _run_align(control)
+    assert (offset_parent[:view_len] == SENTINEL_TOKEN).all().item(), (
+        "contiguous offset slice wrote outside its view"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "topk_ids",
+        "token_lora_mapping",
+        "expert_ids",
+        "num_tokens_post_pad",
+        "adapter_enabled",
+        "lora_ids",
+        "expert_map",
+    ],
+)
+def test_moe_lora_align_block_size_rejects_non_contiguous_tensor(name):
+    """Every tensor read or written through a flat pointer must be contiguous.
+    Fixes the sibling cases of #76288: only the initial sorted_token_ids view
+    was reported, but the launcher flat-indexes all of these buffers."""
+    inputs = _build_align_inputs(
+        num_lora_tokens=8, num_base_tokens=0, max_loras=2
+    )
+    if name == "expert_map":
+        width = inputs["num_experts"]
+        parent = torch.full(
+            (2 * width,), SENTINEL_EXPERT, dtype=torch.int32, device=DEVICE_TYPE
+        )
+        inputs[name] = parent[::2]
+    else:
+        tensor = inputs[name]
+        if tensor.ndim == 2:
+            wide = torch.full(
+                (tensor.shape[0], 2 * tensor.shape[1]),
+                SENTINEL_TOKEN,
+                dtype=tensor.dtype,
+                device=DEVICE_TYPE,
+            )
+            view = wide[:, ::2]
+            view.copy_(tensor)
+        else:
+            parent = torch.full(
+                (2 * tensor.numel(),),
+                SENTINEL_TOKEN,
+                dtype=tensor.dtype,
+                device=DEVICE_TYPE,
+            )
+            view = parent[::2]
+            view.copy_(tensor)
+        inputs[name] = view
+
+    with pytest.raises(RuntimeError, match=f"{name} must be contiguous"):
+        _run_align(inputs)
+
+
+@pytest.mark.parametrize(
+    "name, required_key",
+    [
+        ("sorted_token_ids", "max_loras * max_num_tokens_padded"),
+        ("expert_ids", "max_loras * max_num_m_blocks"),
+        ("num_tokens_post_pad", "max_loras"),
+        ("adapter_enabled", "max_loras"),
+        ("lora_ids", "max_loras + 1"),
+        ("token_lora_mapping", "topk_ids.size(0)"),
+        ("expert_map", "num_experts"),
+    ],
+)
+def test_moe_lora_align_block_size_rejects_undersized_buffer(name, required_key):
+    """Flat-offset writes require each output buffer to cover all LoRA slots;
+    short buffers must fail on the host instead of writing past the end."""
+    inputs = _build_align_inputs(
+        num_lora_tokens=8, num_base_tokens=0, max_loras=2
+    )
+    if name == "sorted_token_ids":
+        required = inputs["max_loras"] * inputs["max_num_tokens_padded"]
+    elif name == "expert_ids":
+        required = inputs["max_loras"] * inputs["max_num_m_blocks"]
+    elif name in ("num_tokens_post_pad", "adapter_enabled"):
+        required = inputs["max_loras"]
+    elif name == "lora_ids":
+        required = inputs["max_loras"] + 1
+    elif name == "token_lora_mapping":
+        required = inputs["topk_ids"].size(0)
+    else:
+        required = inputs["num_experts"]
+
+    if name == "expert_map":
+        inputs[name] = torch.full(
+            (required - 1,), SENTINEL_EXPERT, dtype=torch.int32, device=DEVICE_TYPE
+        )
+    else:
+        inputs[name] = inputs[name][: required - 1]
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(f"{name} must have at least {required_key} elements"),
+    ):
+        _run_align(inputs)
 
 
 if __name__ == "__main__":
