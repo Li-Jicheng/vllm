@@ -20,7 +20,12 @@ from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indi
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.op import exp2, log
 from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
-from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE, is_amd
+from vllm.third_party.flash_linear_attention.ops.utils import (
+    FLA_CHUNK_SIZE,
+    is_amd,
+    make_contiguous,
+    validate_varlen_metadata,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import RCP_LN2, cdiv, next_power_of_2
 
@@ -591,6 +596,12 @@ def recompute_w_u_fwd(
     BT = A.shape[-1]
     BK = 64
     BV = 64
+    k, v, beta, A, q, gk, cu_seqlens, chunk_indices = make_contiguous(
+        k, v, beta, A, q, gk, cu_seqlens, chunk_indices
+    )
+    validate_varlen_metadata(
+        cu_seqlens, chunk_indices, batch_size=B, chunk_size=BT
+    )
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -731,6 +742,12 @@ def chunk_gla_fwd_o_gk(
 ):
     B, T, H, K, V = *q.shape, v.shape[-1]
     BT = chunk_size
+    q, v, g, A, h, o, cu_seqlens, chunk_indices = make_contiguous(
+        q, v, g, A, h, o, cu_seqlens, chunk_indices
+    )
+    validate_varlen_metadata(
+        cu_seqlens, chunk_indices, batch_size=B, chunk_size=BT
+    )
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
@@ -863,6 +880,12 @@ def fused_kda_gate_chunk_cumsum(
             "Only batch size 1 is supported when cu_seqlens are provided"
         )
     B, T, H, D = raw_g.shape
+    raw_g, A_log, g_bias, cu_seqlens, chunk_indices = make_contiguous(
+        raw_g, A_log, g_bias, cu_seqlens, chunk_indices
+    )
+    validate_varlen_metadata(
+        cu_seqlens, chunk_indices, batch_size=B, chunk_size=chunk_size
+    )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = cdiv(T, chunk_size) if cu_seqlens is None else len(chunk_indices)

@@ -119,6 +119,66 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     return wrapper
 
 
+def make_contiguous(*tensors: torch.Tensor | None) -> tuple:
+    """Materialize non-contiguous operands before a flat-offset kernel launch."""
+    return tuple(
+        t.contiguous() if isinstance(t, torch.Tensor) else t for t in tensors
+    )
+
+
+def validate_varlen_metadata(
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    *,
+    batch_size: int,
+    chunk_size: int,
+) -> None:
+    """Validate host-visible varlen launch metadata before a flat-offset launch.
+
+    The kernels address every operand with flat offsets, so a strided or
+    shape-inconsistent ``cu_seqlens`` / ``chunk_indices`` must be rejected
+    before the launch. Only host-side metadata (shapes, dtypes, lengths) is
+    checked here; the values of ``cu_seqlens`` are checked in
+    ``prepare_chunk_indices`` where the host read already happens.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if cu_seqlens is not None:
+        if batch_size != 1:
+            raise ValueError(
+                "Only batch size 1 is supported when cu_seqlens are provided, "
+                f"got batch size {batch_size}"
+            )
+        if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+            raise ValueError(
+                "cu_seqlens must be a 1-D tensor with at least 2 entries, "
+                f"got shape {tuple(cu_seqlens.shape)}"
+            )
+        if cu_seqlens.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"cu_seqlens must be int32 or int64, got {cu_seqlens.dtype}"
+            )
+    if chunk_indices is not None:
+        if chunk_indices.ndim != 2 or chunk_indices.shape[1] != 2:
+            raise ValueError(
+                "chunk_indices must have shape (num_chunks, 2), "
+                f"got {tuple(chunk_indices.shape)}"
+            )
+        if chunk_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"chunk_indices must be int32 or int64, got {chunk_indices.dtype}"
+            )
+        if cu_seqlens is not None:
+            from .index import prepare_chunk_indices
+
+            expected = len(prepare_chunk_indices(cu_seqlens, chunk_size))
+            if chunk_indices.shape[0] != expected:
+                raise ValueError(
+                    f"chunk_indices has {chunk_indices.shape[0]} rows but "
+                    f"cu_seqlens derives {expected} chunks"
+                )
+
+
 @functools.cache
 def get_available_device() -> str:
     try:

@@ -13,7 +13,12 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
-from .utils import check_shared_mem, input_guard
+from .utils import (
+    check_shared_mem,
+    input_guard,
+    make_contiguous,
+    validate_varlen_metadata,
+)
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
@@ -146,6 +151,10 @@ def chunk_local_cumsum_scalar(
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), (
         "chunk_size must be a power of 2"
     )
+    g, cu_seqlens, chunk_indices = make_contiguous(g, cu_seqlens, chunk_indices)
+    validate_varlen_metadata(
+        cu_seqlens, chunk_indices, batch_size=B, chunk_size=chunk_size
+    )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     BT = chunk_size
@@ -182,6 +191,10 @@ def chunk_local_cumsum_vector(
         B, T, H, S = g.shape
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), (
         "chunk_size must be a power of 2"
+    )
+    g, cu_seqlens, chunk_indices = make_contiguous(g, cu_seqlens, chunk_indices)
+    validate_varlen_metadata(
+        cu_seqlens, chunk_indices, batch_size=B, chunk_size=chunk_size
     )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
