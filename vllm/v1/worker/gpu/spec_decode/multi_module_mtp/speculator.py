@@ -714,15 +714,21 @@ def _prepare_input_hidden_states_and_embeddings_kernel(
     dim_mask = dim_block < hidden_size
 
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    if req_state_idx < 0:
+        # Skip cudagraph padded requests.
+        return
+
     query_start = tl.load(query_start_loc_ptr + req_idx)
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
-    query_len = query_end - query_start
+    query_len = max(query_end - query_start, 0)
 
     # Get the number of rejected tokens, and the number of trailing tokens from
     # the last decode step that need to be re-prefilled to update the stale
     # KV cache slots in later MTP modules.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
     num_cached_tokens = tl.load(num_cached_tokens_ptr + req_state_idx)
+    num_rejected = min(max(num_rejected, 0), query_len)
+    num_cached_tokens = min(max(num_cached_tokens, 0), num_speculative_steps - 1)
     num_reprefill_hidden_states = min(max(0, num_rejected - 1), num_cached_tokens)
 
     # The rejected tokens are excluded as inputs to the draft model.
