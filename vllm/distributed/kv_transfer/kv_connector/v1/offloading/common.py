@@ -90,6 +90,8 @@ class TransferJobStatus:
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
     fenced_block_ids: list[int] | None = None
+    # Store source blocks per KV cache group, in config group order.
+    source_block_ids_by_group: tuple[tuple[int, ...], ...] | None = None
     # The trigger of the handler that made a store job. The scheduler sets it.
     trigger: StoreTrigger | None = None
 

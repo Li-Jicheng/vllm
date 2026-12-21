@@ -995,6 +995,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             # restore kv_connector_worker_meta
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
 
+    def on_kv_blocks_invalidated(self, block_ids_by_group):
+        for c in self._connectors:
+            c.on_kv_blocks_invalidated(block_ids_by_group)
+
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
         scheduler side can give each one only its own."""

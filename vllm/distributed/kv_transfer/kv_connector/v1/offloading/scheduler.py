@@ -231,12 +231,24 @@ class _StoreJobSink:
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
     ) -> None:
+        source_blocks: list[tuple[int, ...]] = []
+        offset = 0
+        for size in src_spec.group_sizes:
+            source_blocks.append(
+                tuple(
+                    int(block_id)
+                    for block_id in src_spec.block_ids[offset : offset + size]
+                    if block_id != 0
+                )
+            )
+            offset += size
         job_id = self._scheduler._track_store_job(
             req_id,
             keys,
             trigger=self._trigger,
             fenced_block_ids=fenced_block_ids,
             deferred_fence_block_ids=deferred_fence_block_ids,
+            source_block_ids_by_group=tuple(source_blocks),
         )
         self.jobs[job_id] = TransferJob(
             req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
@@ -1819,6 +1831,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         trigger: StoreTrigger,
         fenced_block_ids: list[int] | None,
         deferred_fence_block_ids: list[int] | None,
+        source_block_ids_by_group: tuple[tuple[int, ...], ...] | None = None,
     ) -> int:
         """Give a store job a job ID, track it, and return the ID."""
         job_status = TransferJobStatus(
@@ -1828,6 +1841,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             is_store=True,
             deferred_fence_block_ids=deferred_fence_block_ids,
             fenced_block_ids=fenced_block_ids,
+            source_block_ids_by_group=source_block_ids_by_group,
             trigger=trigger,
         )
         job_id = self._generate_job_id()
@@ -2042,6 +2056,40 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         with self._manager_locked():
             self._update_connector_output(connector_output)
+
+    def on_kv_blocks_invalidated(self, block_ids_by_group: Sequence[set[int]]):
+        """Drop pending stores that copied blocks a failed load invalidated."""
+        evicted_by_group = [
+            block_ids_by_group[group.group_idx]
+            if group.group_idx < len(block_ids_by_group)
+            else set()
+            for group in self.config.kv_group_configs
+        ]
+        if not any(evicted_by_group):
+            return
+        with self._manager_locked():
+            for job_id, job_status in self._job_statuses.items():
+                if (
+                    not job_status.is_store
+                    or job_status.failed
+                    or job_id < self._stale_job_threshold
+                    or job_status.source_block_ids_by_group is None
+                ):
+                    continue
+                if any(
+                    not evicted.isdisjoint(source_blocks)
+                    for evicted, source_blocks in zip(
+                        evicted_by_group, job_status.source_block_ids_by_group
+                    )
+                ):
+                    job_status.failed = True
+                    logger.warning(
+                        "KV offload store job %d reads a block evicted after a "
+                        "failed KV load; dropping %d chunk(s) from the CPU cache "
+                        "rather than publishing them.",
+                        job_id,
+                        len(job_status.keys),
+                    )
 
     def _update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta

@@ -2712,6 +2712,7 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        evicted_kv_blocks: list[set[int]] | None = None
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
             self.kv_checksum.update_from_output(kv_connector_output)
@@ -2720,11 +2721,10 @@ class Scheduler(SchedulerInterface):
                 self._handle_failed_recving(kv_connector_output.failed_recving)
             )
         if kv_connector_output and kv_connector_output.failed_sync_recving:
-            failed_kv_load_req_ids.update(
-                self._handle_failed_sync_recving(
-                    kv_connector_output.failed_sync_recving
-                )
+            failed, evicted_kv_blocks = self._handle_failed_sync_recving(
+                kv_connector_output.failed_sync_recving
             )
+            failed_kv_load_req_ids.update(failed)
         if self.connector is not None and self._sync_kv_load_blocks:
             for req_id in [
                 r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
@@ -2734,9 +2734,18 @@ class Scheduler(SchedulerInterface):
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
             # count to trigger recomputation of the invalid blocks.
-            failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
+            failed, evicted_by_group = self._handle_invalid_blocks(
+                kv_connector_output.invalid_block_ids
             )
+            failed_kv_load_req_ids.update(failed)
+            if evicted_by_group:
+                if evicted_kv_blocks is None:
+                    evicted_kv_blocks = evicted_by_group
+                else:
+                    for group_blocks, evicted in zip(
+                        evicted_kv_blocks, evicted_by_group
+                    ):
+                        group_blocks.update(evicted)
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
@@ -3057,7 +3066,8 @@ class Scheduler(SchedulerInterface):
         # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
         if self.connector is not None:
             self._update_from_kv_xfer_finished(
-                kv_connector_output or KVConnectorOutput()
+                kv_connector_output or KVConnectorOutput(),
+                evicted_kv_blocks,
             )
 
         # EC Connector: update state from worker-side EC connector output.
@@ -4224,7 +4234,11 @@ class Scheduler(SchedulerInterface):
 
         return True
 
-    def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
+    def _update_from_kv_xfer_finished(
+        self,
+        kv_connector_output: KVConnectorOutput,
+        evicted_kv_blocks: list[set[int]] | None = None,
+    ):
         """KV Connector: update the scheduler state based on the output.
 
         The Worker side connectors add finished_recving and
@@ -4234,6 +4248,10 @@ class Scheduler(SchedulerInterface):
             schedule the request during the next step.
         """
         if self.connector is not None:
+            if evicted_kv_blocks:
+                # Let connectors whose stores read these blocks drop them
+                # before processing this output's completions.
+                self.connector.on_kv_blocks_invalidated(evicted_kv_blocks)
             self.connector.update_connector_output(kv_connector_output)
 
         # KV Connector:: update recv and send status from last step.
@@ -4334,7 +4352,9 @@ class Scheduler(SchedulerInterface):
                     request.has_failed_kv_load = True
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
-    def _handle_failed_sync_recving(self, failed_req_ids: set[str]) -> set[str]:
+    def _handle_failed_sync_recving(
+        self, failed_req_ids: set[str]
+    ) -> tuple[set[str], list[set[int]]]:
         """Recover requests whose synchronous KV load failed.
 
         The step's forward already ran on incomplete KV, so every block the
@@ -4346,7 +4366,8 @@ class Scheduler(SchedulerInterface):
         resume from a partial prefix; otherwise they fail.
 
         Returns:
-            IDs of affected requests whose output this step must be skipped.
+            IDs of affected requests whose output this step must be skipped,
+            and the evicted block IDs per KV cache group.
 
         """
         bad_block_ids: list[set[int]] = [
@@ -4411,7 +4432,7 @@ class Scheduler(SchedulerInterface):
                     len(to_fail),
                     to_fail,
                 )
-            return to_fail
+            return to_fail, blocks_to_evict
 
         for req_id in preempted_early:
             # Its in-flight output came from the bad forward.
@@ -4425,7 +4446,7 @@ class Scheduler(SchedulerInterface):
                 len(affected) + len(preempted_early),
                 len(async_affected),
             )
-        return affected
+        return affected, blocks_to_evict
 
     def _restart_after_failed_sync_load(self, req_ids: set[str]) -> None:
         """Preempt the running requests in `req_ids`, which consumed KV that
@@ -4444,11 +4465,14 @@ class Scheduler(SchedulerInterface):
             request.has_failed_kv_load = True
             self._preempt_request(request, timestamp, drop_stale_output=True)
 
-    def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
+    def _handle_invalid_blocks(
+        self, invalid_block_ids: set[int]
+    ) -> tuple[set[str], list[set[int]] | None]:
         """Handle requests affected by invalid KV cache blocks.
 
         Returns:
-            Set of affected request IDs to skip in update_from_output main loop.
+            Set of affected request IDs to skip in update_from_output main loop,
+            and the evicted block IDs per KV cache group, if any.
 
         """
         if len(self.kv_cache_config.kv_cache_groups) > 1:
@@ -4491,12 +4515,14 @@ class Scheduler(SchedulerInterface):
         total_failed_tokens += num_failed_tokens
 
         if not total_failed_requests:
-            return set()
+            return set(), None
 
         # Evict invalid blocks and downstream dependent blocks from the prefix cache
         # before failing or preempting so no request can hit stale KV.
         if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
+
+        evicted_blocks = [sync_blocks_to_evict] if sync_blocks_to_evict else None
 
         if should_fail:
             all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids
@@ -4507,7 +4533,7 @@ class Scheduler(SchedulerInterface):
                 total_failed_tokens,
                 all_failed_req_ids,
             )
-            return all_failed_req_ids
+            return all_failed_req_ids, evicted_blocks
 
         logger.warning(
             "Recovered from KV load failure: "
@@ -4522,4 +4548,4 @@ class Scheduler(SchedulerInterface):
             self.requests[req_id].has_failed_kv_load = True
         self._restart_after_failed_sync_load(sync_failed_req_ids)
         # Return sync affected IDs to skip in update_from_output
-        return sync_failed_req_ids
+        return sync_failed_req_ids, evicted_blocks

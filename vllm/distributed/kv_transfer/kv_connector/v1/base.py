@@ -41,7 +41,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -824,6 +824,19 @@ class KVConnectorBase_V1(ABC):
         Args:
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
+
+        """
+        return
+
+    def on_kv_blocks_invalidated(self, block_ids_by_group: Sequence[set[int]]):
+        """Called after a KV load failure evicts blocks from the prefix cache.
+
+        Args:
+            block_ids_by_group: For each KV cache group, in
+                `KVCacheConfig.kv_cache_groups` order, the IDs of the blocks
+                evicted because their KV failed to load or was computed after
+                a block that did. Connectors must not publish or load KV read
+                from these blocks.
 
         """
         return
