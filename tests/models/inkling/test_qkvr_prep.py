@@ -393,3 +393,184 @@ def test_rel_projection_schedule_crossover(
 ):
     assert not qkvr_prep.use_rel_proj_throughput(last_latency_rows, rel_extent)
     assert qkvr_prep.use_rel_proj_throughput(first_throughput_rows, rel_extent)
+
+
+def _oob_args(
+    tokens,
+    *,
+    block_table,
+    seq_idx,
+    query_start,
+    slots,
+    attention_slots,
+    conv_cache,
+    key_cache,
+    value_cache,
+):
+    device = "cuda"
+    head_dim = 128
+    d_rel = 16
+    torch.manual_seed(0)
+    qkvr = torch.randn(
+        tokens, head_dim + 2 * head_dim + d_rel, device=device, dtype=torch.bfloat16
+    )
+    k_weight = torch.randn(head_dim, 4, device=device, dtype=torch.bfloat16)
+    v_weight = torch.randn_like(k_weight)
+    q_norm_weight = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
+    k_norm_weight = torch.randn_like(q_norm_weight)
+    rel_proj = torch.randn(d_rel, 8, device=device, dtype=torch.bfloat16)
+    positions = torch.arange(tokens, device=device, dtype=torch.int64)
+    return (
+        qkvr,
+        k_weight,
+        v_weight,
+        q_norm_weight,
+        k_norm_weight,
+        rel_proj,
+        1e-6,
+        1,
+        1,
+        head_dim,
+        d_rel,
+        conv_cache,
+        key_cache,
+        value_cache,
+        positions,
+        block_table,
+        seq_idx,
+        slots,
+        query_start,
+        attention_slots,
+        0,
+        head_dim,
+        16,
+        None,
+    )
+
+
+@pytest.mark.skipif(
+    _cap is None,
+    reason="Inkling QKVR prep kernels require CUDA or ROCm",
+)
+@pytest.mark.parametrize(
+    "module", [nvidia_qkvr_prep, amd_qkvr_prep], ids=["nvidia", "amd"]
+)
+@pytest.mark.parametrize("tokens", [9, 128])
+@torch.inference_mode()
+def test_qkvr_prep_out_of_range_slots_do_not_write_caches(module, tokens):
+    """Out-of-range conv/attention slots must not write past the cache tensors."""
+    device = "cuda"
+    block_size, head_dim = 16, 128
+    num_conv_blocks = 16
+    num_attn_blocks = max(1, tokens // block_size)
+    conv_page = block_size * 2 * head_dim
+    attn_page = block_size * head_dim
+    conv_arena = torch.zeros(
+        (num_conv_blocks + 1) * conv_page, dtype=torch.bfloat16, device=device
+    )
+    conv_cache = conv_arena[: num_conv_blocks * conv_page].view(
+        num_conv_blocks, 1, block_size, 2 * head_dim
+    )
+    key_arena = torch.zeros(
+        (num_attn_blocks + 1) * attn_page, dtype=torch.bfloat16, device=device
+    )
+    key_cache = key_arena[: num_attn_blocks * attn_page].view(
+        num_attn_blocks, block_size, 1, head_dim
+    )
+    value_arena = torch.zeros_like(key_arena)
+    value_cache = value_arena[: num_attn_blocks * attn_page].view(
+        num_attn_blocks, block_size, 1, head_dim
+    )
+    slots = torch.arange(tokens, dtype=torch.int64, device=device)
+    attention_slots = torch.arange(tokens, dtype=torch.int64, device=device)
+    slots[-1] = num_conv_blocks * block_size
+    attention_slots[-1] = num_attn_blocks * block_size
+    args = _oob_args(
+        tokens,
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=device),
+        seq_idx=torch.zeros(tokens, dtype=torch.int32, device=device),
+        query_start=torch.zeros(tokens, dtype=torch.int32, device=device),
+        slots=slots,
+        attention_slots=attention_slots,
+        conv_cache=conv_cache,
+        key_cache=key_cache,
+        value_cache=value_cache,
+    )
+    module.fused_qkvr_prep(*args)
+
+    assert torch.count_nonzero(conv_arena[num_conv_blocks * conv_page :]) == 0
+    assert torch.count_nonzero(key_arena[num_attn_blocks * attn_page :]) == 0
+    assert torch.count_nonzero(value_arena[num_attn_blocks * attn_page :]) == 0
+    assert torch.count_nonzero(conv_cache) > 0
+    assert torch.count_nonzero(key_cache) > 0
+    assert torch.count_nonzero(value_cache) > 0
+
+
+@pytest.mark.skipif(
+    _cap is None,
+    reason="Inkling QKVR prep kernels require CUDA or ROCm",
+)
+@pytest.mark.parametrize(
+    "module", [nvidia_qkvr_prep, amd_qkvr_prep], ids=["nvidia", "amd"]
+)
+@pytest.mark.parametrize("tokens", [9, 128])
+@torch.inference_mode()
+def test_qkvr_prep_out_of_range_block_table_row_is_clamped(module, tokens):
+    """An out-of-range seq_idx row must read block-table row 0, not past the rows."""
+    device = "cuda"
+    block_size, head_dim = 16, 128
+    num_conv_blocks = 16
+    max_blocks = 8
+    num_attn_blocks = max(1, tokens // block_size)
+    split = tokens // 2
+    full_block_table = torch.stack(
+        [
+            torch.full((max_blocks,), 12, dtype=torch.int32, device=device),
+            torch.full((max_blocks,), 11, dtype=torch.int32, device=device),
+        ]
+    )
+    block_table = full_block_table[:1]
+
+    def run(seq_idx_list):
+        torch.manual_seed(0)
+        conv_cache = torch.zeros(
+            num_conv_blocks,
+            1,
+            block_size,
+            2 * head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        conv_cache[11] = 2.0
+        conv_cache[12] = 5.0
+        key_cache = torch.zeros(
+            num_attn_blocks,
+            block_size,
+            1,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        value_cache = torch.zeros_like(key_cache)
+        args = _oob_args(
+            tokens,
+            block_table=block_table,
+            seq_idx=torch.tensor(seq_idx_list, dtype=torch.int32, device=device),
+            query_start=torch.tensor(
+                [0] * split + [split] * (tokens - split),
+                dtype=torch.int32,
+                device=device,
+            ),
+            slots=torch.arange(tokens, dtype=torch.int64, device=device),
+            attention_slots=torch.arange(tokens, dtype=torch.int64, device=device),
+            conv_cache=conv_cache,
+            key_cache=key_cache,
+            value_cache=value_cache,
+        )
+        module.fused_qkvr_prep(*args)
+        return key_cache, value_cache
+
+    expected_key, expected_value = run([0] * tokens)
+    got_key, got_value = run([0] * split + [1] * (tokens - split))
+    torch.testing.assert_close(got_key, expected_key, rtol=0, atol=0)
+    torch.testing.assert_close(got_value, expected_value, rtol=0, atol=0)

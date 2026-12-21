@@ -222,8 +222,11 @@ def _qkvr_qkv_kernel(
     stride_vc_head,
     stride_block_table_req,
     max_blocks,
+    block_table_rows,
     conv_block_size,
+    conv_cache_slots,
     attention_page_size,
+    attention_cache_slots,
     Q_WIDTH: tl.constexpr,
     KV_WIDTH: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr,
@@ -287,17 +290,18 @@ def _qkvr_qkv_kernel(
             head = row % NUM_KV_HEADS
             position = tl.load(positions_ptr + token)
             request = tl.load(seq_idx_ptr + token)
+            request = tl.minimum(tl.maximum(request, 0), block_table_rows - 1)
             conv_slot = tl.load(conv_slot_mapping_ptr + token)
             query_start = tl.load(query_start_ptr + token)
             attention_slot = tl.load(attention_slot_mapping_ptr + token)
-            valid = conv_slot >= 0
+            valid = (conv_slot >= 0) & (conv_slot < conv_cache_slots)
 
             k_col = Q_WIDTH + head * HEAD_DIM
             v_col = Q_WIDTH + KV_WIDTH + head * HEAD_DIM
             k_value = tl.load(qkvr_ptr + token * stride_x_t + k_col + dims)
             v_value = tl.load(qkvr_ptr + token * stride_x_t + v_col + dims)
 
-            safe_slot = tl.maximum(conv_slot, 0)
+            safe_slot = tl.minimum(tl.maximum(conv_slot, 0), conv_cache_slots - 1)
             cache_base = (
                 conv_cache_ptr
                 + (safe_slot // conv_block_size) * stride_cc_block
@@ -379,7 +383,12 @@ def _qkvr_qkv_kernel(
                 qkvr_ptr.dtype.element_ty
             )
 
-            safe_attention_slot = tl.maximum(attention_slot, 0)
+            attention_valid = (attention_slot >= 0) & (
+                attention_slot < attention_cache_slots
+            )
+            safe_attention_slot = tl.minimum(
+                tl.maximum(attention_slot, 0), attention_cache_slots - 1
+            )
             attention_block = safe_attention_slot // attention_page_size
             attention_offset = safe_attention_slot % attention_page_size
             tl.store(
@@ -389,7 +398,7 @@ def _qkvr_qkv_kernel(
                 + head * stride_kc_head
                 + dims,
                 k_normalized,
-                mask=attention_slot >= 0,
+                mask=attention_valid,
             )
             tl.store(
                 value_cache_ptr
@@ -398,7 +407,7 @@ def _qkvr_qkv_kernel(
                 + head * stride_vc_head
                 + dims,
                 v_rounded,
-                mask=attention_slot >= 0,
+                mask=attention_valid,
             )
 
 
@@ -473,8 +482,11 @@ def _kv_kernel(
     stride_vc_head,
     stride_block_table_req,
     max_blocks,
+    block_table_rows,
     conv_block_size,
+    conv_cache_slots,
     attention_page_size,
+    attention_cache_slots,
     Q_WIDTH: tl.constexpr,
     KV_WIDTH: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -491,12 +503,13 @@ def _kv_kernel(
     head = tl.full([BLOCK_ROWS], head_id, tl.int64)
     position = tl.load(positions_ptr + token, mask=row_mask, other=0)
     request = tl.load(seq_idx_ptr + token, mask=row_mask, other=0)
+    request = tl.minimum(tl.maximum(request, 0), block_table_rows - 1)
     conv_slot = tl.load(conv_slot_mapping_ptr + token, mask=row_mask, other=-1)
     query_start = tl.load(query_start_ptr + token, mask=row_mask, other=0)
     attention_slot = tl.load(
         attention_slot_mapping_ptr + token, mask=row_mask, other=-1
     )
-    valid = row_mask & (conv_slot >= 0)
+    valid = row_mask & (conv_slot >= 0) & (conv_slot < conv_cache_slots)
 
     k_col = Q_WIDTH + head * HEAD_DIM
     v_col = Q_WIDTH + KV_WIDTH + head * HEAD_DIM
@@ -510,7 +523,7 @@ def _kv_kernel(
         mask=row_mask[:, None],
         other=0.0,
     )
-    safe_slot = tl.maximum(conv_slot, 0)
+    safe_slot = tl.minimum(tl.maximum(conv_slot, 0), conv_cache_slots - 1)
     cache_base = (
         conv_cache_ptr
         + (safe_slot // conv_block_size) * stride_cc_block
@@ -588,10 +601,14 @@ def _kv_kernel(
         qkvr_ptr.dtype.element_ty
     )
 
-    safe_attention_slot = tl.maximum(attention_slot, 0)
+    safe_attention_slot = tl.minimum(
+        tl.maximum(attention_slot, 0), attention_cache_slots - 1
+    )
     attention_block = safe_attention_slot // attention_page_size
     attention_offset = safe_attention_slot % attention_page_size
-    attention_mask = row_mask & (attention_slot >= 0)
+    attention_mask = (
+        row_mask & (attention_slot >= 0) & (attention_slot < attention_cache_slots)
+    )
     tl.store(
         key_cache_ptr
         + attention_block[:, None] * stride_kc_block
@@ -693,8 +710,11 @@ def _run_tiled_kv(
         value_cache.stride(2),
         conv_block_table.stride(0),
         conv_block_table.shape[1],
+        conv_block_table.shape[0],
         conv_block_size,
+        conv_cache.shape[0] * conv_block_size,
         key_cache.shape[1],
+        key_cache.shape[0] * key_cache.shape[1],
         Q_WIDTH=num_q_heads * head_dim,
         KV_WIDTH=num_kv_heads * head_dim,
         NUM_KV_HEADS=num_kv_heads,
@@ -773,8 +793,11 @@ def _run_fused_small(
         value_cache.stride(2),
         conv_block_table.stride(0),
         conv_block_table.shape[1],
+        conv_block_table.shape[0],
         conv_block_size,
+        conv_cache.shape[0] * conv_block_size,
         key_cache.shape[1],
+        key_cache.shape[0] * key_cache.shape[1],
         Q_WIDTH=num_q_heads * head_dim,
         KV_WIDTH=num_kv_heads * head_dim,
         NUM_Q_HEADS=num_q_heads,
